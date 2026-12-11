@@ -20,6 +20,7 @@
 #include <cmath>
 #include <string>
 #include <vector>
+#include <array>
 #include <deque>
 #include <map>
 #include <set>
@@ -113,6 +114,18 @@ static float g_lightScale = 1.0f;   // --light-scale F: lights.ini radiance x F 
                                     // apart, ~1.35 key in gamma space (runs/tune-17.txt; Yuna's face F2 103 vs game 110)    // --chr-albedo k (0..2): character (skinned) albedo = texture x k. The game lights characters
                                     // apart from the scene (phyrechrlit: 3 squared half-Lambert lights, key ~1.35, in gamma space)
 static float g_vcGamma = 1.0f;      // --vc-gamma g: residual^g (2.2 darkened rock below Remix's albedo-independent specular floor: flat grey, NOTES 18)
+// The sky as a dome light lights the scenery itself, on top of what the residual expects from lights.ini (12 Dec 2026: intro
+// ground 184 against the game's 47). The residual therefore also divides by the dome's own light: its irradiance on a
+// surface with that normal (upper hemisphere of the dome map, 9 spherical harmonics), in the unit "what a white surface shows".
+static float g_vcDome = 1.0f;        // --vc-dome k: share of the dome's light the residual accounts for (0 = none); kind 1 sky only
+static float g_vcModel = 1.0f;       // --vc-model k: scale of the lights.ini model (ambient + key fit) in the residual
+static bool g_domeShOn = false; static float g_domeSh[9][3]; static uint64_t g_domeShKey = 0;
+static void DomeIrr(const float n[3], float e[3]) {
+    const float x = n[0], y = n[1], z = n[2];
+    const float b[9] = {0.282095f, 0.488603f * y, 0.488603f * z, 0.488603f * x, 1.092548f * x * y, 1.092548f * y * z, 0.315392f * (3 * z * z - 1), 1.092548f * x * z, 0.546274f * (x * x - y * y)};
+    const float a[9] = {1.0f, 2.0f / 3, 2.0f / 3, 2.0f / 3, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f};   // cosine lobe / pi
+    for (int k = 0; k < 3; k++) { float s = 0; for (int i = 0; i < 9; i++) s += a[i] * b[i] * g_domeSh[i][k]; e[k] = s > 0 ? s : 0; }
+}
 static bool g_vcFitLum = false;     // --vc-fit-lum: divide by the fit's luminance only (keeps the baked hue: warm twice under the
                                      // warm key); default per channel (runs/tune-48/50: chroma 4.4 -> 4.1)
 static float g_vcFitL[3] = {-0.75f, 0.08f, -0.65f};   // --vc-fit lx ly lz ar ag ab kr kg kb: towards the baked key light,
@@ -126,6 +139,9 @@ static bool g_skyBake = true;        // --no-sky-bake. The sky dome (PS f4ee4b33
 static float g_skyBakeGain = 2.7f;   // --sky-bake-gain k (tune-63, with the cloud layer composited: 2.2 9.9, 2.7 9.3, 3.3 9.5; before the layer 1.75, tune-30/31)
 static float g_skyDomeGain = 1.0f;   // --sky-dome-gain k
 static bool g_skyDome = true;        // --no-sky-dome: the lit-shader sky (kind 2) as a Remix dome light; off = baked onto the dome mesh
+static bool g_skyDome1 = true;       // --no-sky-dome1: the uv animation sky (kind 1, PS f4ee4b33; intro) as a dome light too. As an emissive shell it
+                                     // blocked the distant fill light: tower, rock and far city were dark shapes (12 Dec 2026, capture-intro-logo)
+static float g_skyDome1Gain = 1.0f;  // --sky-dome1-gain k
 static bool g_skyLayerBake = true;   // --no-sky-layer-bake: composite the blended horizon/cloud layer into the dome bake
 static uint32_t g_skyBakeW = 2048;   // --sky-bake-w w: decoded source mip width (the bake covers the dome's u range, <= 8192 wide)
 static float g_chrAmbient = 0.1f;    // --chr-ambient k (runs/tune-46: 0 11.5, 0.05 11.1, 0.1 10.8, 0.2 10.8): characters emit texture x k (the game adds ambient 0.28 x tex to
@@ -191,6 +207,8 @@ static bool g_effects = true;       // --no-effects: skip the additive effect dr
 // only (rtx.enableCullingInSecondaryRays is off), so shadows and bounce light still see both sides. --cull-flip reverses
 // the winding rule (diagnosis).
 static int g_cull = 1; static bool g_cullFlip = false;
+static int g_skyOpen = 0;          // --sky-open N: the emissive sky shell (kind 1 sky, PS f4ee4b33) as an additive blended surface, which shadow
+                                    // rays pass: a solid shell blocks the distant fill light and the scenery inside goes dark (12 Dec 2026, intro)
 static bool g_skyLayers = false;    // --sky-layers: also draw the blended horizon/cloud layers of the sky (as emissive they show as a hard slab)
 // Water (phyrewatershader.fx: PS samples the scene copy "ColorBuffer" in t0 for refraction, two scrolling normal maps, a cube
 // map). Seen 11 Dec 2026 in the Submerged Ruins as a flat white glowing sheet: t0 is a render target (no texture file ->
@@ -332,10 +350,20 @@ struct Scene {
     // Additive effects of the main pass (vfxadditiveshader.fx: campfire flames, embers, sparkles): no scene struct, World +
     // WorldViewProjection, effect texture in t1 (t0 = depth for soft particles). PS: a = tex.a * 2 COLOR0.a,
     // rgb = a * min(tex.rgb * 2 COLOR0.rgb, 1), blended ONE/ONE or SRC_ALPHA/ONE.
+    // A blended effect draw on a plane fixed to the camera (the FINAL FANTASY X logo of the intro): the hook puts it into the
+    // 2D layer (UiCameraPlane in ui.inc, same test), so with a layer from the game it is not an effect of the host's.
+    bool CameraPlane(const Draw& d) const {
+        const Shader* v = VS(d);
+        if (!v || v->scene >= 0 || v->wvp < 0 || v->wvp + 64 > (int)d.vsCb.size() || !d.r.blendEnable) return false;
+        const float* M = (const float*)(d.vsCb.data() + v->wvp);
+        const float s = std::max(std::max(fabsf(M[0]), fabsf(M[5])), 1e-9f) * 1e-4f;
+        return fabsf(M[1]) < s && fabsf(M[2]) < s && fabsf(M[4]) < s && fabsf(M[6]) < s && fabsf(M[12]) < s && fabsf(M[13]) < s && fabsf(M[15]) > 1e-3f;
+    }
     bool IsEffect(const Draw& d) const {
         const Shader* v = VS(d); const Shader* p = PS(d);
         if (!v || !p || v->scene >= 0 || v->world < 0 || !d.r.blendEnable || !d.r.hasDsv || d.r.rtW != bbw || d.r.rtH != bbh) return false;
         if (!(d.r.kind == 0 || d.r.kind == 2) || d.r.topo != 4) return false;
+        if (g_uiFromGame && CameraPlane(d)) return false;
         if (p->hash == 0xdcd859b2e33c28a2ULL || p->hash == 0xb08d6ba085560253ULL) return true;
         // the comets' ribbons at 1000 (VS fa99e5d0: o1 = 2 COLOR, depth test off): vfxetnbledingzwritenclipshader 50411134
         // (same math as dcd859b2, ONE/ONE) and vfxnoiseblurshaderadditive dc8d087b (tex x 2 COLOR, SRC_ALPHA/ONE)
@@ -784,7 +812,8 @@ static const char* BuildVerts(const Scene& sc, const Draw& d, const DrawMeta& m,
                 float wl = sqrtf(wn[0] * wn[0] + wn[1] * wn[1] + wn[2] * wn[2]); if (wl > 1e-8f) for (float& x : wn) x /= wl;
                 float ll = sqrtf(g_vcFitL[0] * g_vcFitL[0] + g_vcFitL[1] * g_vcFitL[1] + g_vcFitL[2] * g_vcFitL[2]);
                 float d = std::max(0.0f, (wn[0] * g_vcFitL[0] + wn[1] * g_vcFitL[1] + wn[2] * g_vcFitL[2]) / ll);
-                float f[3]; for (int r = 0; r < 3; r++) f[r] = (g_vcFitA[r] + g_vcFitK[r] * d) * g_lightScale;
+                float f[3]; for (int r = 0; r < 3; r++) f[r] = (g_vcFitA[r] + g_vcFitK[r] * d) * g_lightScale * g_vcModel;
+                if (g_domeShOn && g_vcDome > 0) { float e[3]; DomeIrr(wn, e); for (int r = 0; r < 3; r++) f[r] += g_vcDome * e[r]; }
                 if (g_vcLights && !g_resLights.empty()) {   // + sphere lights: radiance x (r/dist)^2 x max(0, n.l) = what a white surface shows
                     float wp[3];
                     for (int r = 0; r < 3; r++) wp[r] = m.xf[r * 4] * P[0] * m.scl[0] + m.xf[r * 4 + 1] * P[1] * m.scl[1] + m.xf[r * 4 + 2] * P[2] * m.scl[2] + m.xf[r * 4 + 3];
@@ -892,7 +921,7 @@ struct Renderer {
     struct TexFile { std::wstring path; uint64_t hash = 0; };
     std::map<uint64_t, TexFile> ddsOf;                                   // texture id -> dds file
     std::map<std::pair<uint32_t, int>, remixapi_MaterialHandle> mats;    // (tex id, mode | alphaRef << 8)
-    struct Inst { remixapi_MeshHandle mesh; remixapi_Transform xf; uint32_t category; bool vertexColor, blend, effect, ui, skinned, fxBaked, oneSided; int uiKind; };
+    struct Inst { remixapi_MeshHandle mesh; remixapi_Transform xf; uint32_t category; bool vertexColor, blend, effect, ui, skinned, fxBaked, oneSided, skyOpen; int uiKind; };
     // g_cull: is this draw sent single sided, and must its triangles be rewound for it? The game shows the clockwise side
     // (on screen) when it culls counter-clockwise ones: cull BACK (3) with clockwise fronts, or cull FRONT (2) with
     // counter-clockwise fronts. Remix's front is the clockwise side.
@@ -988,6 +1017,7 @@ struct Renderer {
         out[3] = std::min(std::max(tx[3] * c63[3] * c[3] * c53[3], 0.0f), 1.0f);
     }
     std::vector<const Draw*> skyLayers; uint64_t skyLayerKey = 0;
+    std::vector<const Draw*> skyOpaque1; uint64_t skyDome1Key = 0;   // kind 1: this frame's opaque sky sized draws (upper and lower shell), all in one dome
     std::unordered_map<uint64_t, bool> skyLayerIs;   // kind 2: static key of a blended lit draw -> it is sky sized
     std::unordered_map<uint64_t, bool> skyBase;            // kind 2: static keys of opaque lit draws that turned out to be sky domes
     uint64_t SkyKey2(uint64_t key) const {           // a kind 2 dome bake carries the layers and the fog
@@ -1070,10 +1100,20 @@ struct Renderer {
     // dome (black above it otherwise) and the dome's own UVs leave a seam. As a closed emissive sphere mesh it blocked the
     // distant fill light and the scenery went dark (sph1); a dome light casts no shadow and takes no fog.
     remixapi_LightHandle domeNow = nullptr; std::vector<remixapi_LightHandle> skyDomes; std::map<uint64_t, remixapi_LightHandle> skyDomeOf;
+    std::map<uint64_t, std::array<float, 27>> domeShOf; std::map<remixapi_LightHandle, uint64_t> domeHashOf;
     remixapi_LightHandle BakeSkyDome(const Draw& d) {
         if (!haveCam || d.psCb.size() < 67 * 16) return nullptr;
         const float O[3] = {cam.position.x, cam.position.y, cam.position.z};
-        LayerMap M; if (!BuildOneLayer(d, O, M)) return nullptr;
+        const int kind = SkyKind(PsHash(d)); LayerMap M;
+        if (kind == 1 && !skyOpaque1.empty()) {   // every opaque shell part, in draw order, each where nothing is yet
+            bool any = false;
+            for (const Draw* od : skyOpaque1) {
+                LayerMap one; if (!BuildOneLayer(*od, O, one)) continue;
+                if (!any) { M = std::move(one); any = true; continue; }
+                for (size_t o = 0; o < one.px.size(); o += 4) if (M.px[o + 3] <= 0 && one.px[o + 3] > 0) memcpy(&M.px[o], &one.px[o], 16);
+            }
+            if (!any) return nullptr;
+        } else if (!BuildOneLayer(d, O, M)) return nullptr;
         LayerMap lm; const bool layer = g_skyLayerBake && BuildLayerMap(O, lm);
         const uint32_t W = M.w, H = M.h; std::vector<float> A((size_t)W * H);
         for (size_t o = 0; o < (size_t)W * H; o++) {   // premultiplied: sheets over the dome
@@ -1107,7 +1147,7 @@ struct Renderer {
             sfDens = -logf(1.0f - a) / zM; sfLim = fog.limit; sfR = g_skyFogReach * fog.farZ; sfH = g_skyFogHeight * sfR;
             for (int k = 0; k < 3; k++) { float x = std::max(0.0f, fog.color[k]); sfT[k] = std::min(1.0f, std::max(0.0f, std::min(x, 0.4f) * 2.1f + std::min(std::max(x, 0.4f), 0.58f) * 1.08f - 0.47f)); }
         }
-        float linMax = 1e-6f;
+        float linMax = 1e-6f; double sh[9][3] = {};
         for (uint32_t y = 0; y < H; y++) {
             float wFog = 0;
             if (sfDens > 0) {
@@ -1118,6 +1158,12 @@ struct Renderer {
             for (uint32_t x = 0; x < W; x++) {
                 size_t o = (size_t)y * W + x;
                 for (int k = 0; k < 3; k++) { float v = std::min(1.0f, std::max(0.0f, M.px[o * 4 + k] + rowc[y * 3 + k] * (1 - A[o]))); v += wFog * (sfT[k] - v); mean[k] += v; v = powf(v, 2.2f); M.px[o * 4 + k] = v; linMax = std::max(linMax, v); }
+                if (kind == 1 && y * 2 < H) {   // the dome's light on the scene: upper hemisphere only, the ground hides the rest
+                    const float lat = (0.5f - (y + 0.5f) / H) * 3.14159265f, az = ((x + 0.5f) / W - 0.5f) * 6.2831853f, cl = cosf(lat);
+                    const float dx = cl * cosf(az), dy = sinf(lat), dz = cl * sinf(az), dw = cl * (6.2831853f / W) * (3.14159265f / H);
+                    const float b[9] = {0.282095f, 0.488603f * dy, 0.488603f * dz, 0.488603f * dx, 1.092548f * dx * dy, 1.092548f * dy * dz, 0.315392f * (3 * dz * dz - 1), 1.092548f * dx * dz, 0.546274f * (dx * dx - dy * dy)};
+                    for (int i = 0; i < 9; i++) for (int k = 0; k < 3; k++) sh[i][k] += (double)M.px[o * 4 + k] * b[i] * dw;
+                }
             }
         }
         const float linScale = 0.98f / linMax;
@@ -1135,6 +1181,11 @@ struct Renderer {
         }
         t.mips = (uint32_t)t.subs.size();
         uint64_t hsh = Fnv(t.data.data(), t.data.size(), 0xd03eULL + W);
+        if (kind == 1) {
+            const float rad = g_skyBakeGain * g_skyDomeGain * g_skyDome1Gain; std::array<float, 27> s;
+            for (int i = 0; i < 9; i++) for (int k = 0; k < 3; k++) s[i * 3 + k] = (float)sh[i][k] * rad;
+            domeShOf[hsh] = s;
+        }
         auto mit = skyDomeOf.find(hsh); if (mit != skyDomeOf.end()) return mit->second;
         wchar_t name[64]; swprintf(name, 64, L"\\tex\\skydome-%016llx.dds", (unsigned long long)hsh);
         static std::wstring keep[16]; static int nkeep = 0; std::wstring& path = keep[nkeep++ % 16]; path = runDir + name;
@@ -1144,11 +1195,13 @@ struct Renderer {
         remixapi_LightInfoDomeEXT dome{}; dome.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_DOME_EXT; dome.colorTexture = path.c_str();
         const float dm[3][4] = {{0, 1, 0, 0}, {0, 0, 1, 0}, {1, 0, 0, 0}}; memcpy(dome.transform.matrix, dm, sizeof(dm));
         remixapi_LightInfo li{}; li.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO; li.hash = hsh; li.pNext = &dome;
-        const float domeRad = g_skyBakeGain * g_skyDomeGain / linScale; li.radiance = {domeRad, domeRad, domeRad};
+        const float domeRad = g_skyBakeGain * g_skyDomeGain * (kind == 1 ? g_skyDome1Gain : 1.0f) / linScale; li.radiance = {domeRad, domeRad, domeRad};
         remixapi_LightHandle lh = nullptr;
         if (rx.CreateLight(&li, &lh) != REMIXAPI_ERROR_CODE_SUCCESS || !lh) { Log("sky dome: CreateLight failed"); return nullptr; }
-        skyDomes.push_back(lh); skyDomeOf[hsh] = lh; const double n = (double)W * H;
-        Log("sky dome (lit shader sky, fog limit %.2f, %zu sheets%s): %ux%u %ls from %.0f %.0f %.0f, rows %d..%d covered, mean %.3f %.3f %.3f, radiance %.2f",
+        skyDomes.push_back(lh); skyDomeOf[hsh] = lh; domeHashOf[lh] = hsh; const double n = (double)W * H;
+        if (kind == 1) { const float up[3] = {0, 1, 0}, side[3] = {0, 0, -1}; float eu[3], es[3]; const auto& s = domeShOf[hsh]; float keep[9][3]; memcpy(keep, g_domeSh, sizeof(keep)); memcpy(g_domeSh, s.data(), sizeof(keep)); DomeIrr(up, eu); DomeIrr(side, es); memcpy(g_domeSh, keep, sizeof(keep));
+            Log("sky dome light on the scene: facing up %.3f %.3f %.3f, facing -z %.3f %.3f %.3f (white surface shows)", eu[0], eu[1], eu[2], es[0], es[1], es[2]); }
+        Log("sky dome (kind %d sky, fog limit %.2f, %zu sheets%s): %ux%u %ls from %.0f %.0f %.0f, rows %d..%d covered, mean %.3f %.3f %.3f, radiance %.2f", kind,
             fog.have ? fog.limit : 0.0f, skyLayers.size(), layer ? "" : " not composited", W, H, name, O[0], O[1], O[2], first, last, mean[0] / n, mean[1] / n, mean[2] / n, domeRad);
         return lh;
     }
@@ -1245,7 +1298,8 @@ struct Renderer {
         if (!WriteDds(path, t)) { Log("sky bake: writing %ls failed", name); return nullptr; }
         remixapi_MaterialInfoOpaqueEXT op{}; op.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT;
         op.albedoConstant = {0, 0, 0}; op.opacityConstant = 1; op.roughnessConstant = 1; op.metallicConstant = 0; op.alphaTestType = 7;
-        remixapi_MaterialInfo mi{}; mi.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO; mi.pNext = &op; mi.hash = hsh;
+        if (g_skyOpen) { op.blendType_hasvalue = 1; op.blendType_value = g_skyOpen > 1 ? g_skyOpen - 2 : 1; }
+        remixapi_MaterialInfo mi{}; mi.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO; mi.pNext = &op; mi.hash = hsh + (uint64_t)g_skyOpen * 0x0b3e;
         mi.emissiveTexture = path.c_str(); mi.emissiveIntensity = g_skyBakeGain; mi.emissiveColorConstant = {0, 0, 0};
         mi.spriteSheetRow = 1; mi.spriteSheetCol = 1; mi.filterMode = 1; mi.wrapModeU = 1; mi.wrapModeV = 1;
         remixapi_MaterialHandle mh = nullptr;
@@ -1795,6 +1849,22 @@ struct Renderer {
                     DrawMeta lm; GetMeta(sc, d, lm); skyLayers.push_back(&d);
                     skyLayerKey = Fnv(d.psCb.data() + 53 * 16, 13 * 16, StaticKey(sc, d, lm)) | 1; break;   // cb53..65 + buffers
                 }
+        skyOpaque1.clear(); skyDome1Key = 0; const bool hadDomeSh = g_domeShOn;
+        if (g_skyBake && g_skyDome && g_skyDome1)
+            for (const Draw& d : draws) {
+                if (PsHash(d) != 0xf4ee4b33991208dbULL || d.r.blendEnable || !sc.IsMain3D(d) || d.psCb.size() < 67 * 16) continue;
+                DrawMeta lm; GetMeta(sc, d, lm); if (lm.skinned || UsesDynamic(sc, d)) continue;
+                uint64_t sk = StaticKey(sc, d, lm);
+                auto e = skyLayerIs.find(sk);
+                if (e == skyLayerIs.end()) {   // the shader also scrolls textures on ordinary scenery: only sky sized draws
+                    std::vector<remixapi_HardcodedVertex> lv; std::vector<uint32_t> li; std::vector<float> keep = g_fxHdr;
+                    const char* err = BuildVerts(sc, d, lm, lv, li); g_fxHdr.swap(keep);
+                    e = skyLayerIs.emplace(sk, !err && WorldExtent(lv, lm.xf) > kSkyExtent).first;
+                }
+                if (!e->second) continue;
+                skyOpaque1.push_back(&d); skyDome1Key = Fnv(&sk, 8, skyDome1Key) | 1;
+            }
+        if (skyOpaque1.empty() || !hadDomeSh) { g_domeShOn = false; g_domeShKey = 0; }   // kept from the frame before while the same kind of sky is drawn
         std::vector<const Draw*> ui;
         std::vector<remixapi_HardcodedVertex> verts; std::vector<uint32_t> idx;
         for (const Draw& d : draws) {
@@ -1825,6 +1895,8 @@ struct Renderer {
                 { int32_t q[3]; for (int c = 0; c < 3; c++) q[c] = (int32_t)lroundf(scl[c] * 1024.0f); key = Fnv(q, sizeof(q), key); }
                 if (rewind) { const uint8_t w = 1; key = Fnv(&w, 1, key); }
                 if (skyLayerKey && !fx && !d.r.blendEnable && PsHash(d) == 0xf4ee4b33991208dbULL) key = Fnv(&skyLayerKey, 8, key);   // dome bakes carry the layer
+                if (skyDome1Key && !fx && !d.r.blendEnable && PsHash(d) == 0xf4ee4b33991208dbULL) key = Fnv(&skyDome1Key, 8, key);
+                if (g_domeShOn && g_vcDome > 0 && !fx && PsHash(d) != 0xf4ee4b33991208dbULL) { uint64_t q = g_domeShKey + (uint64_t)lroundf(g_vcDome * 4096); key = Fnv(&q, 8, key); }   // the residual holds the dome's light
                 const uint64_t baseKey = key; const bool sky2 = !fx && !d.r.blendEnable && SkyKind(PsHash(d)) == 2;
                 if (sky2 && skyBase.count(baseKey)) key = SkyKey2(baseKey);
                 auto it = cache.find(key);
@@ -1834,6 +1906,7 @@ struct Renderer {
                     Cached c; c.sky = !fx && !(m.mode & 0x800000) && WorldExtent(verts, m.xf) > kSkyExtent;
                     if (c.sky && sky2 && g_skyBake && !skyBase.count(baseKey)) { skyBase[baseKey] = true; key = SkyKey2(baseKey); }
                     if (c.sky && sky2 && g_skyBake && g_skyDome) c.dome = BakeSkyDome(d);
+                    if (c.sky && !skyOpaque1.empty() && !fx && !d.r.blendEnable && SkyKind(PsHash(d)) == 1) c.dome = BakeSkyDome(d);
                     remixapi_MaterialHandle skyMat = (c.sky && !c.dome) ? BakeSky(d, verts, idx, m.tex, m.xf) : nullptr;
                     if (c.sky && !c.dome) { c.skyPts.reserve(verts.size() * 3); for (const auto& v : verts) for (int r = 0; r < 3; r++) c.skyPts.push_back(m.xf[r * 4] * v.position[0] + m.xf[r * 4 + 1] * v.position[1] + m.xf[r * 4 + 2] * v.position[2] + m.xf[r * 4 + 3]); }
                     if (fx) FxBackground(verts, m.xf);
@@ -1843,7 +1916,12 @@ struct Renderer {
                     it = cache.emplace(key, c).first;
                     if (!c.sky && !fx) { float lo[3], hi[3]; WorldExtent(verts, m.xf, lo, hi); for (int r = 0; r < 3; r++) { bmin[r] = std::min(bmin[r], lo[r]); bmax[r] = std::max(bmax[r], hi[r]); } }
                 }
-                if (it->second.dome) { domeNow = it->second.dome; lastSky++; continue; }   // the sky is a dome light: no mesh
+                if (it->second.dome) {   // the sky is a dome light: no mesh
+                    domeNow = it->second.dome; lastSky++;
+                    auto hq = domeHashOf.find(domeNow); auto sq = hq != domeHashOf.end() ? domeShOf.find(hq->second) : domeShOf.end();
+                    if (sq != domeShOf.end() && SkyKind(PsHash(d)) == 1) { memcpy(g_domeSh, sq->second.data(), sizeof(g_domeSh)); g_domeShOn = true; g_domeShKey = hq->second | 1; }
+                    continue;
+                }
                 if (!it->second.mesh) { lastSkip++; continue; }
                 if (it->second.sky && (m.mode & 1) && !g_skyLayers) continue;
                 if (it->second.sky && haveCam) { const std::vector<float>& q = it->second.skyPts; float best = skyNear * skyNear;
@@ -1851,7 +1929,7 @@ struct Renderer {
                     skyNear = sqrtf(best); }
                 in.mesh = it->second.mesh; memcpy(in.xf.matrix, m.xf, 48); in.fxBaked = it->second.fxBaked;
                 in.category = (it->second.sky && g_skyCamera) ? REMIXAPI_INSTANCE_CATEGORY_BIT_SKY : 0;
-                in.oneSided = oneSided && !it->second.sky;
+                in.oneSided = oneSided && !it->second.sky; in.skyOpen = g_skyOpen && it->second.sky;
                 lastSky += it->second.sky; lastStatic++;
             } else {
                 if (const char* err = BuildVerts(sc, d, m, verts, idx)) { skipReasons[err]++; lastSkip++; continue; }
@@ -2056,6 +2134,11 @@ struct Renderer {
                 be.textureAlphaOperation = 1; be.textureAlphaArg1Source = 1; be.textureAlphaArg2Source = 2;   // SelectArg1: texture alpha
                 be.alphaTestCompareOp = 7; be.tFactor = 0xFFFFFFFF; (void)g;
                 ii.pNext = &be;
+            }
+            if (in.skyOpen) {   // additive (dst + src): over the empty background the same picture, and no shadow on the scene
+                if (!ii.pNext) { be.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_BLEND_EXT; be.colorBlendOp = 0; be.alphaBlendOp = 0; be.writeMask = 0xF; be.textureColorOperation = 1; be.textureColorArg1Source = 1; be.textureColorArg2Source = 2; be.alphaTestCompareOp = 7; be.tFactor = 0xFFFFFFFF; ii.pNext = &be; }
+                be.alphaBlendEnabled = 1; be.srcColorBlendFactor = 1; be.dstColorBlendFactor = 1; be.srcAlphaBlendFactor = 1; be.dstAlphaBlendFactor = 1;
+                be.textureAlphaOperation = 1; be.textureAlphaArg1Source = 3; be.textureAlphaArg2Source = 2; be.isVertexColorBakedLighting = 0;
             }
             bool saneXf = true;
             for (int r = 0; r < 3; r++) for (int c = 0; c < 4; c++) saneXf &= std::isfinite(ii.transform.matrix[r][c]) && fabsf(ii.transform.matrix[r][c]) < kSaneLimit;
@@ -2513,6 +2596,8 @@ int main(int argc, char** argv) {
         else if (a == "--vc-gamma" && i + 1 < argc) g_vcGamma = (float)atof(argv[++i]);
         else if (a == "--vc-fit-lum") g_vcFitLum = true;
         else if (a == "--vc-fit-rgb") g_vcFitLum = false;
+        else if (a == "--vc-dome" && i + 1 < argc) g_vcDome = (float)atof(argv[++i]);
+        else if (a == "--vc-model" && i + 1 < argc) g_vcModel = (float)atof(argv[++i]);
         else if (a == "--vc-fit-lum") g_vcFitLum = true;
         else if (a == "--vc-fit" && i + 9 < argc) { float* d[3] = {g_vcFitL, g_vcFitA, g_vcFitK}; for (int j = 0; j < 9; j++) d[j / 3][j % 3] = (float)atof(argv[++i]); }
         else if (a == "--sky-camera") g_skyCamera = true;
@@ -2522,6 +2607,9 @@ int main(int argc, char** argv) {
         else if (a == "--chr-ambient" && i + 1 < argc) g_chrAmbient = (float)atof(argv[++i]);
         else if (a == "--sky-bake-gain" && i + 1 < argc) g_skyBakeGain = (float)atof(argv[++i]);
         else if (a == "--sky-bake-w" && i + 1 < argc) g_skyBakeW = (uint32_t)atoi(argv[++i]);
+        else if (a == "--sky-open" && i + 1 < argc) g_skyOpen = atoi(argv[++i]);
+        else if (a == "--no-sky-dome1") g_skyDome1 = false;
+        else if (a == "--sky-dome1-gain" && i + 1 < argc) g_skyDome1Gain = (float)atof(argv[++i]);
         else if (a == "--sky-emissive" && i + 1 < argc) g_skyEmissive = (float)atof(argv[++i]);
         else if (a == "--no-sky-layers") g_skyLayers = false;
         else if (a == "--sky-layers") g_skyLayers = true;

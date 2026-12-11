@@ -42,11 +42,27 @@ static bool UiClearOverride(void* rtv) {
 //     stay (11 Dec 2026: the title menu's Load / start options screen is drawn this way and was black with a wider rule).
 // Called under the lock, for a draw that passed LiveIsMainDraw. 0: 2D, stays; 1: a main-pass draw the host does not draw,
 // stays; 2: world geometry, the host's.
+// A blended effect draw on a plane fixed to the camera is 2D whatever its shader (12 Dec 2026: the FINAL FANTASY X logo at
+// the end of the intro is 17 vfx draws, lettering and wings alpha blended with vfxdefaultshader a377bbac, which the host
+// draws as additive glow: a white ghost of the logo without its black lettering). WorldViewProjection of such a plane:
+// x and y each depend on their own axis only, w on z only, with a constant part (row 3 = 0 0 c d, d != 0). Billboards the
+// game builds in view space have a bare projection there (row 3 = 0 0 1 0) and stay world effects.
+static bool UiCameraPlane(const float* M) {
+    float a = fabsf(M[0]), b = fabsf(M[5]);
+    float s = (a > b ? a : b) * 1e-4f; if (s < 1e-13f) s = 1e-13f;
+    return fabsf(M[1]) < s && fabsf(M[2]) < s && fabsf(M[4]) < s && fabsf(M[6]) < s &&
+           fabsf(M[12]) < s && fabsf(M[13]) < s && fabsf(M[15]) > 1e-3f;
+}
 static int UiDrawClass() {
     auto vit = g_vs.find(g_st.vs); if (vit == g_vs.end()) return 0;
     const ShaderInfo& vs = vit->second;
     if (vs.hash == 0x96a928ed381d65c1ULL) return 0;
     auto pit = g_ps.find(g_st.ps); uint64_t ps = pit != g_ps.end() ? pit->second.hash : 0;
+    if (vs.offScene < 0 && vs.offWVP >= 0 && g_st.blend) {
+        D3D11_BLEND_DESC bd{}; ((ID3D11BlendState*)g_st.blend)->GetDesc(&bd);
+        const float* M = CBFloat(g_st.vsCB[0], vs.offWVP);
+        if (bd.RenderTarget[0].BlendEnable && M && UiCameraPlane(M)) return 0;
+    }
     int kind2d = (ps == 0xa7f564f9729de741ULL && vs.offScene < 0) ? 1 : vs.hash == 0x09d9c35315771609ULL ? 2 : 0;
     if (kind2d && vs.offWVP >= 0 && g_st.blend) {
         D3D11_BLEND_DESC bd{}; ((ID3D11BlendState*)g_st.blend)->GetDesc(&bd);

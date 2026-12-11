@@ -1,6 +1,6 @@
 """What is in front of the camera in a captured frame?
-   python rays.py <capture.ffxc>
-Casts five rays from the captured eye (screen centre and four offsets) against the world-space triangles of every scene draw
+   python rays.py <capture.ffxc> ["x,y;x,y;..."]
+Casts five rays (or one per given screen point, NDC -1..1 with y up) from the captured eye (screen centre and four offsets) against the world-space triangles of every scene draw
 and lists the nearest hits per ray: distance, draw seq, which side of the triangle is hit, and the draw's cull and blend state.
 A nearest hit on the side the game culls means the game's camera looks through that surface (it sits behind a back face),
 which a path tracer only reproduces when the mesh is sent single sided (host --cull).
@@ -35,7 +35,10 @@ def main():
     def unproj(x, y, z):
         p = inv @ np.array([x, y, z, 1.0]); return p[:3] / p[3]
     print("eye", eye.round(2), "scene draws", len(meshes))
-    for nx, ny in [(0, 0), (-0.6, 0), (0.6, 0), (0, 0.6), (0, -0.6)]:
+    pts = [(0, 0), (-0.6, 0), (0.6, 0), (0, 0.6), (0, -0.6)]
+    if len(sys.argv) > 2:   # own screen points: "x,y;x,y" in NDC (-1..1, y up)
+        pts = [tuple(float(c) for c in p.split(",")) for p in sys.argv[2].split(";")]
+    for nx, ny in pts:
         dr = unproj(nx, ny, 0.8) - unproj(nx, ny, 0.2); dr /= np.linalg.norm(dr)
         if np.dot(dr, unproj(nx, ny, 0.5) - eye) < 0: dr = -dr
         hits = []
