@@ -1,0 +1,70 @@
+[14] VS uses: (no cbuffer use)
+      blendframe, brightnessshader, hdao, pausemenushader, phyrefxaa, phyremlaa, screenfade, ssao, vfxfflogo, vfxnoiseblurshader, vfxnoiseblurshaderadditive, vfxscreenfiltershader, vfxzclearshader, video
+[13] VS uses: WorldViewProjection@128
+      vfxadditivenclipshader, vfxadditiveshader, vfxadditiveshadernt, vfxadditivezwriteshader, vfxadditivezwriteshadernt, vfxnotextureshader, vfxnotexturezwriteshader, vfxsubstractclutshader, vfxsubstractshader2nt, vfxsubstractshadernt, vfxsubstractzwriteshader, vfxsubstractzwriteshader2, vfxsubstractzwriteshadernt
+[12] VS uses: World@32 WorldViewProjection@160
+      abmapshadercone, abmapshaderwave, chreasyshadow, chry0shadow, menudefaultshader, menudefaultshaderna, menudefaultshadernb, menudefaultshaderntnb, menudefaultshaderntztest, optimizedfontshader, vfxdefaultshadermagic662, vfxperszclearshader
+[11] VS uses: WorldViewProjection@160
+      menudefaultshadernt, vfxadditiveclutshader, vfxetnbledingshader, vfxgrayscaleshader, vfxnzadditiveshader, vfxseawaveshader, vfxseawaveshadernt, vfxtexturevideo, vfxtkruntimeclutshader, vfxwaterspecialshader, vfxzwritealphatestshader
+[10] VS uses: WorldViewProjection@192
+      vfxdefaultshader, vfxdttspecialshader, vfxextendedalphamodulatentshader, vfxextendedalphamodulateshader, vfxmodulateyiqshader, vfxsubstractnotexture, vfxsubstractshader, vfxsubstractshader2, vfxzwritenclipshader, vfxzwriteshader
+[7] VS uses: WorldViewProjection@128 ViewProjection@192 zCrct@256 zMatrix@272
+      vfxshapeshader, vfxshapezwriteshader, vfxsubstract2zmatshader, vfxsubstractzmatshader, vfxzmatadditiventshader, vfxzmatadditiveshader, vfxzmatadditivezwriteshader
+[6] VS uses: WorldViewProjection@96
+      vfxetnbledingzwritenclipshader, vfxetnbledingzwriteshader, vfxnoztestshader, vfxnoztestzwriteshader, vfxntnbledingzwriteshader, vfxsubstractshader3
+[3] VS uses: UvScaleBias@32
+      cutbuffer, phyrecolorcorrection, phyredistortionshader
+[3] VS uses: WorldViewProjection@96 ViewProjection@160 zCrct@224 zMatrix@240
+      vfxetnbledingzwritezmatshader, vfxzmatadditivenoztestntshader, vfxzmatadditivenoztestshader
+[2] VS uses: scene@48 World@480 WorldView@544 WorldViewProjection@672 ScrollSpeed_X@1072 ScrollSpeed_Y@1076
+      additiveeffectsshader, phyreuvanimationshader
+[2] VS uses: World@32 WorldViewProjection@96
+      characterbtmtotop, vfxgroundspecialshader
+[2] VS uses: UvScaleBias@48
+      copybuffer, phyrebrokenscreen
+[2] VS uses: scene@32 WorldInverse@752 BoneTransforms@1328
+      magicfile249, magicfile297
+[2] VS uses: World@464 WorldView@528 WorldViewProjection@592
+      vfxadditivewaterwithnormalshader, vfxwaterwithnormalshader
+[1] VS uses: UvScaleBias@64
+      phyreblur
+[1] VS uses: scene@48 LgtMatVec@512 LgtMatClr@576 BoneTransforms@1344 VertexColorOrigin@6528 VertexColorModify@6544 VertexColorHeightNow@6560 VertexColorHeightGradient@6564
+      phyrechrlitshader
+[1] VS uses: World@480 WorldView@544 WorldViewProjection@672
+      phyredefaultlitshader
+[1] VS uses: GaussianBlurOffsets@496
+      phyredepthoffield
+[1] VS uses: FocusDepth@48
+      phyrefocuseffect
+[1] VS uses: UvScaleBias@80
+      phyreglow
+[1] VS uses: scene@48 MySMScaleBias@480 MySMScaleBias2@496 World@512 WorldView@576 WorldViewProjection@704 LightViewProjection@832 LVP2@896
+      phyreiceshader
+[1] VS uses: scene@48 World@640 WorldView@704 WorldViewProjection@832
+      phyreprerenderedshader
+[1] VS uses: World@48 CameraAspectRatio@112
+      phyretext
+[1] VS uses: scene@48 World@480 WorldView@544 WorldViewProjection@672 ScrollSpeed_tex0_X@1068 ScrollSpeed_tex0_Y@1072 ScrollSpeed_nml1_X@1080 ScrollSpeed_nml1_Y@1084 ScrollSpeed_nml2_X@1088 ScrollSpeed_nml2_Y@1092
+      phyrewatershader
+[1] VS uses: scene@48 World@480 WorldView@544 WorldViewProjection@672 ScrollSpeed_tex0_X@1068 ScrollSpeed_tex0_Y@1072 ScrollSpeed_nml1_X@1080 ScrollSpeed_nml1_Y@1084 ScrollSpeed_nml2_X@1088 ScrollSpeed_nml2_Y@1092 circleWaveHorizontalStrength@1120 circleWaveVerticalStrength@1124 sineWaveStrength@1128 sineWave2Strength@1132 draughtOffset@1136 buoyancyFix@1140 magicNumber@1144
+      phyrewaveshader
+[1] VS uses: GaussianBlurBufferSize@32 UvScaleBias@64
+      shadowblur
+[1] VS uses: SMAA_RT_METRICS@64
+      smaa
+[1] VS uses: offsets@32
+      unsharpmask
+[1] VS uses: World@64 WorldViewProjection@192 ViewProjection@256 zCrct@356 zMatrix@368
+      vfxaddtiveclutzmat
+[1] VS uses: World@32 WorldViewProjection@96 LvMatrix@176 LcMatrix@240 MdiLight@304
+      vfxetnblendingzwritelightshader
+[1] VS uses: WorldViewProjection@192 ViewProjection@256 zCrct@320 zMatrix@336
+      vfxextendedalphamodulatentzmatshader
+[1] VS uses: World@32 WorldViewProjection@160 LvMatrix@224 LcMatrix@288 MdiLight@352
+      vfxmodulatelightshader
+[1] VS uses: WorldViewProjection@96 OffsetX@160 OffsetY@164
+      vfxnzadditiveshadernt
+[1] VS uses: WorldViewProjection@96 ScreenShift@160
+      vfxscreenshiftnoztestzwriteshader
+[1] VS uses: World@64 WorldViewProjection@128 ViewProjection@192 zCrct@256 zMatrix@272
+      vfxshapeshadernt

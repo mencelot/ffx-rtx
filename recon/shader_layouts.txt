@@ -1,0 +1,203 @@
+files: 793 blobs: 12607 types: {'ps_4_0': 8649, 'vs_4_0': 3958}
+
+== cbuffers (stage, name, size): count ==
+     548  ('ps', '$Globals', 1072)
+     504  ('ps', '$Globals', 1088)
+     463  ('ps', '$Globals', 7104)
+     406  ('ps', '$Globals', 1984)
+     378  ('vs', '$Globals', 7104)
+     357  ('ps', '$Globals', 7072)
+     342  ('vs', '$Globals', 1072)
+     329  ('vs', '$Globals', 6992)
+     316  ('vs', '$Globals', 1088)
+     313  ('ps', '$Globals', 7040)
+     309  ('ps', '$Globals', 1952)
+     309  ('ps', '$Globals', 7136)
+     302  ('vs', '$Globals', 1984)
+     301  ('ps', '$Globals', 6992)
+     281  ('ps', '$Globals', 2016)
+     255  ('ps', '$Globals', 1920)
+     249  ('vs', '$Globals', 1872)
+     240  ('ps', '$Globals', 7008)
+     228  ('ps', '$Globals', 1248)
+     227  ('ps', '$Globals', 1872)
+     217  ('vs', '$Globals', 1936)
+     215  ('ps', '$Globals', 1936)
+     204  ('vs', '$Globals', 7056)
+     204  ('ps', '$Globals', 1232)
+     202  ('ps', '$Globals', 7056)
+     191  ('ps', '$Globals', 7168)
+     179  ('ps', '$Globals', 1888)
+     170  ('ps', '$Globals', 7200)
+     153  ('ps', '$Globals', 2048)
+     146  ('vs', '$Globals', 1248)
+     134  ('vs', '$Globals', 1232)
+     132  ('ps', '$Globals', 2080)
+     128  ('vs', '$Globals', 1120)
+     124  ('ps', '$Globals', 6912)
+     113  ('ps', '$Globals', 1792)
+     106  ('ps', '$Globals', 7184)
+     102  ('ps', '$Globals', 1120)
+     100  ('ps', '$Globals', 7024)
+     100  ('ps', '$Globals', 1904)
+      94  ('ps', '$Globals', 2064)
+
+== distinct key-matrix layouts ==
+     548  ps $Globals(1072): scene@48, World@480, WorldView@544, WorldInverse@608, WorldViewProjection@672, WorldViewInverse@736
+     504  ps $Globals(1088): scene@48, World@480, WorldView@544, WorldInverse@608, WorldViewProjection@672, WorldViewInverse@736
+     406  ps $Globals(1984): scene@48, World@640, WorldView@704, WorldInverse@768, WorldViewProjection@832, WorldViewInverse@896
+     357  ps $Globals(7072): scene@48, World@640, WorldView@704, WorldInverse@768, WorldViewProjection@832, WorldViewInverse@896, BoneTransforms@1344
+     354  ps $Globals(7104): scene@48, World@640, WorldView@704, WorldInverse@768, WorldViewProjection@832, WorldViewInverse@896, BoneTransforms@1344
+     342  vs $Globals(1072): scene@48, World@480, WorldView@544, WorldInverse@608, WorldViewProjection@672, WorldViewInverse@736
+     329  vs $Globals(6992): scene@48, World@640, WorldView@704, WorldInverse@768, WorldViewProjection@832, WorldViewInverse@896, BoneTransforms@1344
+     316  vs $Globals(1088): scene@48, World@480, WorldView@544, WorldInverse@608, WorldViewProjection@672, WorldViewInverse@736
+     313  ps $Globals(7040): scene@48, World@640, WorldView@704, WorldInverse@768, WorldViewProjection@832, WorldViewInverse@896, BoneTransforms@1344
+     309  ps $Globals(1952): scene@48, World@640, WorldView@704, WorldInverse@768, WorldViewProjection@832, WorldViewInverse@896
+     309  ps $Globals(7136): scene@48, World@640, WorldView@704, WorldInverse@768, WorldViewProjection@832, WorldViewInverse@896, BoneTransforms@1344
+     302  vs $Globals(1984): scene@48, World@640, WorldView@704, WorldInverse@768, WorldViewProjection@832, WorldViewInverse@896
+     301  ps $Globals(6992): scene@48, World@640, WorldView@704, WorldInverse@768, WorldViewProjection@832, WorldViewInverse@896, BoneTransforms@1344
+     281  ps $Globals(2016): scene@48, World@640, WorldView@704, WorldInverse@768, WorldViewProjection@832, WorldViewInverse@896
+     257  vs $Globals(7104): scene@48, World@640, WorldView@704, WorldInverse@768, WorldViewProjection@832, WorldViewInverse@896, BoneTransforms@1344
+     255  ps $Globals(1920): scene@48, World@640, WorldView@704, WorldInverse@768, WorldViewProjection@832, WorldViewInverse@896
+     249  vs $Globals(1872): scene@48, World@640, WorldView@704, WorldInverse@768, WorldViewProjection@832, WorldViewInverse@896
+     228  ps $Globals(1248): scene@48, World@480, WorldView@544, WorldInverse@608, WorldViewProjection@672, WorldViewInverse@736
+     227  ps $Globals(1872): scene@48, World@640, WorldView@704, WorldInverse@768, WorldViewProjection@832, WorldViewInverse@896
+     218  ps $Globals(7008): scene@48, World@640, WorldView@704, WorldInverse@768, WorldViewProjection@832, WorldViewInverse@896, BoneTransforms@1344
+     217  vs $Globals(1936): scene@48, World@640, WorldView@704, WorldInverse@768, WorldViewProjection@832, WorldViewInverse@896
+     215  ps $Globals(1936): scene@48, World@640, WorldView@704, WorldInverse@768, WorldViewProjection@832, WorldViewInverse@896
+     203  vs $Globals(7056): scene@48, World@640, WorldView@704, WorldInverse@768, WorldViewProjection@832, WorldViewInverse@896, BoneTransforms@1344
+     186  ps $Globals(7056): scene@48, World@640, WorldView@704, WorldInverse@768, WorldViewProjection@832, WorldViewInverse@896, BoneTransforms@1344
+     184  ps $Globals(1232): scene@48, World@480, WorldView@544, WorldInverse@608, WorldViewProjection@672, WorldViewInverse@736
+     179  ps $Globals(1888): scene@48, World@640, WorldView@704, WorldInverse@768, WorldViewProjection@832, WorldViewInverse@896
+     170  ps $Globals(7168): scene@48, World@640, WorldView@704, WorldInverse@768, WorldViewProjection@832, WorldViewInverse@896, BoneTransforms@1344
+     170  ps $Globals(7200): scene@48, World@640, WorldView@704, WorldInverse@768, WorldViewProjection@832, WorldViewInverse@896, BoneTransforms@1344
+     153  ps $Globals(2048): scene@48, World@640, WorldView@704, WorldInverse@768, WorldViewProjection@832, WorldViewInverse@896
+     146  vs $Globals(1248): scene@48, World@480, WorldView@544, WorldInverse@608, WorldViewProjection@672, WorldViewInverse@736
+
+== per-family VS input signatures ==
+  abmapshadercone                          x1    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  abmapshaderwave                          x1    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  additiveeffectsshader                    x8    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  blendframe                               x1    VERTEX0 TEXCOORD0
+  brightnessshader                         x1    POSITION0 TEXCOORD0
+  characterbtmtotop                        x1    POSITION0 NORMAL0 TEXCOORD0
+  chreasyshadow                            x1    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  chry0shadow                              x1    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  copybuffer                               x9    POSITION0 TEXCOORD0
+  cutbuffer                                x1    POSITION0 TEXCOORD0
+  hdao                                     x5    VERTEX0 TEXCOORD0
+  magicfile249                             x4    POSITION0 NORMAL0 BLENDINDICES0 BLENDWEIGHTS0 TEXCOORD0
+  magicfile297                             x4    POSITION0 NORMAL0 BLENDINDICES0 BLENDWEIGHTS0 TEXCOORD0
+  menudefaultshader                        x2    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  menudefaultshader                        x1    POSITION0 TEXCOORD0
+  menudefaultshaderna                      x1    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  menudefaultshadernb                      x1    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  menudefaultshadernt                      x2    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  menudefaultshaderntnb                    x1    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  menudefaultshaderntztest                 x1    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  optimizedfontshader                      x1    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  pausemenushader                          x1    VERTEX0 TEXCOORD0
+  phyreblur                                x4    VERTEX0 TEXCOORD0
+  phyreblur                                x2    WPOS0 COLOR0 TEXCOORD0
+  phyrebrokenscreen                        x6    WPOS0 COLOR0 TEXCOORD0
+  phyrebrokenscreen                        x3    POSITION0 TEXCOORD0
+  phyrechrlitshader                        x749  POSITION0 NORMAL0 BLENDINDICES0 BLENDWEIGHTS0 TEXCOORD0
+  phyrechrlitshader                        x638  POSITION0 NORMAL0 TEXCOORD0
+  phyrechrlitshader                        x204  POSITION0 NORMAL0 TEXCOORD0 COLOR1
+  phyrechrlitshader                        x191  POSITION0 NORMAL0 BLENDINDICES0 BLENDWEIGHTS0 TEXCOORD0 COLOR1
+  phyrecolorcorrection                     x1    POSITION0 TEXCOORD0
+  phyredefaultlitshader                    x480  POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  phyredefaultlitshader                    x171  POSITION0
+  phyredefaultlitshader                    x154  POSITION0 NORMAL0 COLOR0 COLOR1 TEXCOORD0
+  phyredefaultlitshader                    x30   POSITION0 NORMAL0 COLOR0 TEXCOORD0 TEXCOORD5
+  phyredepthoffield                        x4    POSITION0 TEXCOORD0
+  phyredepthoffield                        x3    POSITION0
+  phyredistortionshader                    x1    WPOS0 COLOR0 TEXCOORD0
+  phyrefocuseffect                         x1    POSITION0 TEXCOORD0
+  phyrefxaa                                x2    SV_VertexID0
+  phyreglow                                x5    VERTEX0 TEXCOORD0
+  phyreiceshader                           x32   POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  phyremlaa                                x5    POSITION0 TEXCOORD0
+  phyremlaa                                x2    POSITION0
+  phyreprerenderedshader                   x20   POSITION0 NORMAL0 TEXCOORD0
+  phyretext                                x7    POSITION0 TEXCOORD0
+  phyreuvanimationshader                   x56   POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  phyreuvanimationshader                   x10   POSITION0
+  phyrewatershader                         x136  POSITION0 NORMAL0 COLOR0 TEXCOORD0 TEXCOORD4 TEXCOORD6 TEXCOORD7 TANGENT0
+  phyrewatershader                         x12   POSITION0 NORMAL0 COLOR0 TEXCOORD0 TEXCOORD6 TEXCOORD7 TANGENT0
+  phyrewaveshader                          x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0 TEXCOORD6 TEXCOORD7 TEXCOORD1
+  screenfade                               x3    VERTEX0 TEXCOORD0
+  shadowblur                               x4    POSITION0 TEXCOORD0
+  shadowblur                               x1    WPOS0 COLOR0 TEXCOORD0 NORMAL0
+  smaa                                     x7    VERTEX0 TEXCOORD0
+  ssao                                     x6    VERTEX0 TEXCOORD0
+  unsharpmask                              x2    POSITION0 TEXCOORD0
+  vfxadditiveclutshader                    x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxadditivenclipshader                   x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxadditiveshader                        x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxadditiveshadernt                      x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxadditivewaterwithnormalshader         x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxadditivezwriteshader                  x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxadditivezwriteshadernt                x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxaddtiveclutzmat                       x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxdefaultshader                         x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxdefaultshadermagic662                 x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxdttspecialshader                      x8    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxetnbledingshader                      x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxetnbledingzwritenclipshader           x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxetnbledingzwriteshader                x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxetnbledingzwritezmatshader            x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxetnblendingzwritelightshader          x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxextendedalphamodulatentshader         x8    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxextendedalphamodulatentzmatshader     x8    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxextendedalphamodulateshader           x8    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxfflogo                                x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxgrayscaleshader                       x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxgroundspecialshader                   x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxmodulatelightshader                   x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxmodulateyiqshader                     x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxnoiseblurshader                       x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxnoiseblurshaderadditive               x2    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxnotextureshader                       x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxnotexturezwriteshader                 x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxnoztestshader                         x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxnoztestzwriteshader                   x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxntnbledingzwriteshader                x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxnzadditiveshader                      x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxnzadditiveshadernt                    x6    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxperszclearshader                      x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxscreenfiltershader                    x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxscreenshiftnoztestzwriteshader        x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxseawaveshader                         x5    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxseawaveshadernt                       x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxshapeshader                           x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxshapeshadernt                         x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxshapezwriteshader                     x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxsubstract2zmatshader                  x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxsubstractclutshader                   x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxsubstractnotexture                    x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxsubstractshader                       x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxsubstractshader2                      x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxsubstractshader2nt                    x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxsubstractshader3                      x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxsubstractshadernt                     x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxsubstractzmatshader                   x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxsubstractzwriteshader                 x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxsubstractzwriteshader2                x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxsubstractzwriteshadernt               x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxtexturevideo                          x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxtkruntimeclutshader                   x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxwaterspecialshader                    x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxwaterwithnormalshader                 x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxzclearshader                          x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxzmatadditivenoztestntshader           x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxzmatadditivenoztestshader             x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxzmatadditiventshader                  x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxzmatadditiveshader                    x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxzmatadditivezwriteshader              x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxzwritealphatestshader                 x1    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxzwritenclipshader                     x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  vfxzwriteshader                          x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
+  video                                    x1    POSITION0 TEXCOORD0
+
+scene struct -> C:\Program Files (x86)\Steam\steamapps\common\FINAL FANTASY FFX&FFX-2 HD Remaster\ffx-rtx\recon\shaders\scene_struct.txt

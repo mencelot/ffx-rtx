@@ -1,0 +1,2714 @@
+// ffxhost: 64-bit RTX Remix API host for FINAL FANTASY X.
+//
+//   ffxhost.exe --capture <file.ffxc> [--seconds 40] [--shot-frame N]     replay one captured frame
+//   ffxhost.exe --live [--seconds 0]  [--shot-frame N]                     render the running game, streamed by the hook
+//   common: [--runtime <dir with d3d9.dll>] [--no-vertex-color] [--sky-camera] [--sky-emissive X]
+//
+// Records (../common/ffxc.h) come from a capture file or, live, from the hook over the named pipe FFXRTX_PIPE.
+// Albedo textures -> DDS files (tex\<content hash>.dds), main-pass draws -> Remix meshes (static ones cached,
+// characters CPU-skinned every frame), camera -> remixapi_CameraInfoParameterizedEXT. Run dir = the exe's folder.
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <d3d9.h>
+#include <remix/remix_c.h>
+#include "../common/ffxc.h"
+#include <cstdio>
+#include <cstdint>
+#include <cstring>
+#include <cstdarg>
+#include <cmath>
+#include <string>
+#include <vector>
+#include <deque>
+#include <map>
+#include <set>
+#include <unordered_map>
+#include <algorithm>
+#include <mutex>
+#include <thread>
+#include <atomic>
+
+// ------------------------------------------------------------------ log
+static FILE* g_log = nullptr;
+static LARGE_INTEGER g_qpf, g_t0;
+static double Now() { LARGE_INTEGER t; QueryPerformanceCounter(&t); return double(t.QuadPart - g_t0.QuadPart) / double(g_qpf.QuadPart); }
+static std::mutex g_logLock;
+static void Log(const char* fmt, ...) {
+    char buf[4096]; va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
+    std::lock_guard<std::mutex> l(g_logLock);
+    printf("[%8.3f] %s\n", Now(), buf); fflush(stdout);
+    if (g_log) { fprintf(g_log, "[%8.3f] %s\n", Now(), buf); fflush(g_log); }
+}
+static uint64_t Fnv(const void* p, size_t n, uint64_t h = 1469598103934665603ULL) {
+    const uint8_t* b = (const uint8_t*)p; for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ULL; } return h;
+}
+
+// ------------------------------------------------------------------ options
+static bool g_vertexColor = true;   // --no-vertex-color: send white
+static int g_vcMode = 3;            // --vc residual|baked|modulate2x|off (default residual, shots/tune-15.png): 2 = COLOR0 as baked lighting (Remix keeps the hue only; texture detail survives),
+                                    // 1 = albedo x COLOR0 x 2 like the game's unlit shader (clips bright texels: flat rock)
+                                    // 3 = residual: albedo x min(1, 2 COLOR0 / fit(n)), fit = the baked light (ambient + key, see
+                                    // tools/bakedlight.py): keeps the baked AO / charring / painted dirt, Remix does the lighting
+static bool g_vcAlpha2x = false;
+static int g_chrOp = 3;             // --chr-op n: Remix texture op for the character scale. Probed: 3/4/5 all act as Modulate
+                                    // (no 2x/4x), 6 = Add; so --chr-albedo can only darken
+static float g_chrAlbedo = 1.0f;
+static std::set<uint32_t> g_hideSeq;   // --hide-seq a,b,..: skip these draw seqs (replay diagnosis)
+static int g_envOp = -1;            // --env-op n: texture colour op for vertex-coloured opaque instances (probe)
+static float g_vcConst = -1;
+static std::vector<float> g_fxHdr;   // raw COLOR0 (4 floats per output vertex) of the last draw BuildVerts made (empty: none)
+static bool g_fxBake = true;         // --no-fx-bake. Additive effect draws (PS dcd859b2, ONE/ONE, <= --fx-bake-tris triangles) are
+                                     // evaluated on the CPU like the game: each triangle subdivided (up to n x n, by its texel size),
+                                     // min(tex.rgb x 2c.rgb, 1) x tex.a x 2c.a per grid vertex; brightness -> vertex alpha, hue per piece.
+                                     // The sunset glow (draw 180 at 1000) is 10 stacked sprites whose red saturates (min(.., 1)) into
+                                     // orange-yellow; the constant-colour path kept them red and (2a)^2.2 crushed their alpha 0.04-0.25
+static int g_fxBakeN = 12;           // --fx-bake-n n: most subdivisions per triangle edge
+static int g_fxBakeTexels = 8;       // --fx-bake-texels t: one subdivision per t texels (of the decoded mip, <= 256 wide)
+static bool g_fxBakeTex = true;      // --fx-bake-notex: also bake tex.a and drop the texture. Default: Remix applies tex.a per pixel
+                                     // (speckle textures, draws 185-237 at 1000, keep their detail), the bake holds the rest
+static float g_fxBakeClip = 1.0f;    // --fx-bake-clip c (0 = off): the game adds in an 8-bit target, so stacked layers clip per
+                                     // channel: the sun's 10 sprites sum to (3.2, 1.45, 0.03) at the core -> (1, 1, 0.03), yellow. Each
+                                     // grid vertex sums the draw's layers covering the same uv at about the same place, clips at c
+                                     // and keeps its share (game units, with the blurred tex.a)
+static float g_fxBakeBg = 0.45f;     // --fx-bake-bg B (< 0 = off: clip / gamma above): the game shows min(B + S, 1) in display
+                                     // space over a background B; the linear light to add is T = (B + min(S, 1 - B))^2.2 - B^2.2
+                                     // (x gain = 1 / exposure). Nearly linear over a bright sky, crushes faint speckles over dark
+static float g_fxBakeBgRgb[3] = {0.6f, 0.35f, 0.22f};   // tune-66: the sunset sky behind far effects (grey 0.45: chroma 3.4 -> 3.2)
+//   // --fx-bake-bg-rgb r g b (r < 0: grey --fx-bake-bg): background of far effects per channel.
+                                     // Orange 0.62/0.42/0.25 whitens the 1820 sprites like the game but tints the haze teal over the
+                                     // darker mountain (runs/tune-52/53: 10.5 vs grey 10.4, shots/spark7-zoom.png)
+static float g_fxBakeBgNear = 0.15f; // --fx-bake-bg-near B: background for effects nearer than --fx-bake-far units to the camera
+static float g_fxBakeFar = 500.0f;   // (the campfire smoke 351 sits over dark rock, B ~0.15; the sunset halo at ~1800 over the sky)
+static int g_fxProbeL = -1, g_fxProbeA = 64; static float g_fxProbeD = 60.0f; static int g_fxProbeFlip = 0; static uint32_t g_fxProbeCol[3] = {0, 0, 0};
+static float g_fxBakeAlphaMax = 0.25f;   // --fx-bake-alpha-max a: Remix emits (texture.a x vertex.a)^2 x intensity and lets
+                                        // a x Y(colour) occlude what is behind; the bake stores sqrt(brightness / level) with
+                                        // the level high enough that a <= this (less occlusion of the layers behind)
+static bool g_fxHueLum = true;   // --no-fx-hue-lum. Remix emits a blended-emissive surface as srgb->linear(vertex rgb) x Y(vertex rgb
+                                 // as stored) x alpha (fx probes, runs/NOTES step 27): the bake stores the hue sRGB-encoded and
+                                 // divides the brightness by that luminance (red was emitted at 0.21, blue 0.07, grey 0.5 at 0.5)   // --fx-probe-cols a,b,c (hex rgb; single quads)   // --fx-probe L,a: test stacks of baked-effect quads (see BuildFrame)
+static uint32_t g_fxCategory = 0;    // --fx-category bits: Remix instance category flags for effect instances (512 = particle)
+static uint32_t g_fxBakeDebug = 0;   // --fx-bake-debug texId: log the bake's numbers at its brightest samples
+static bool g_fxBakeScreen = true;   // --fx-bake-uv-stack: old stack sum (same uv, nearby). Default: the layers of a draw that
+                                     // cover the point on the camera's view plane, each with its own texel (concentric halos)
+static int g_fxBakeTris = 64;
+static int g_fxBakeSheetTris = 256;
+static int g_fxBakeSheetTexels = 32;  // --fx-bake-sheet-texels n: their subdivision (texels per step; the tinted texture's alpha
+                                      // carries the per-texel glitter, the grid only colour / brightness; 8 cost ~40 ms a frame live)
+static int g_fxBakeFarTris = 64;      // --fx-bake-far-tris n: additive effects beyond --fx-bake-far may have up to n triangles (256 bakes
+                                      // 1820's 192-triangle haze: 1820 13.5 -> 13.0 but 1000 10.0 -> 10.5, a white horizon band too bright
+                                      // and a streak at 1820, runs/tune-54; the campfire's 96-triangle flames, near, bake worse: tune-53)   // --fx-bake-sheet-tris n: the same limit for the vfxdefault glitter sheets (192 triangles)        // --fx-bake-tris m: draws with more triangles keep the constant-colour path
+static float g_fxBakeGain = 1.32f;   // --fx-bake-gain k: emission = k x T (tune-65 with the sqrt alpha encoding: 2.64 9.2, 1.32 9.0, 0.66 9.3)
+static float g_fxBakeGamma = 1.0f;   // --fx-bake-gamma g: the stack total T = min(S, clip)^g (display -> linear), shared by layers
+struct ResLight { float p[3], r, rgb[3]; };
+static std::vector<ResLight> g_resLights;   // lights.ini sphere lights (x light-scale), for the residual's lighting model
+static bool g_vcLights = false;              // --vc-lights: residual also divides by the sphere lights (default off since runs/tune-35..38:
+                                            // the modelled fire darkened the ground's albedo more than Remix's fire relit it)
+static float g_vcLightUnits = 1.5f;         // --vc-light-units u: fit units per "white surface shows" unit (fit K 0.60 / key 0.40)       // --vc-const k: environment residual forced to k (diagnosis)
+static float g_roughness = 0.7f;   // --roughness r: opaque materials' roughness
+static float g_chrTex = 1.6f;       // --chr-tex k: character (skinned) albedo textures scaled by k in their own (gamma) space:
+                                    // the game lights characters apart (phyrechrlit key ~1.35, in gamma space)
+static float g_lightScale = 1.0f;   // --light-scale F: lights.ini radiance x F and the environment residual / F. The environment
+                                    // stays about the same, characters (no residual) come out F x brighter: the game lights them
+                                    // apart, ~1.35 key in gamma space (runs/tune-17.txt; Yuna's face F2 103 vs game 110)    // --chr-albedo k (0..2): character (skinned) albedo = texture x k. The game lights characters
+                                    // apart from the scene (phyrechrlit: 3 squared half-Lambert lights, key ~1.35, in gamma space)
+static float g_vcGamma = 1.0f;      // --vc-gamma g: residual^g (2.2 darkened rock below Remix's albedo-independent specular floor: flat grey, NOTES 18)
+static bool g_vcFitLum = false;     // --vc-fit-lum: divide by the fit's luminance only (keeps the baked hue: warm twice under the
+                                     // warm key); default per channel (runs/tune-48/50: chroma 4.4 -> 4.1)
+static float g_vcFitL[3] = {-0.75f, 0.08f, -0.65f};   // --vc-fit lx ly lz ar ag ab kr kg kb: towards the baked key light,
+static float g_vcFitA[3] = {0.49f, 0.46f, 0.42f};     // ambient and key colours (captures 1000/1350/1820 agree)
+static float g_vcFitK[3] = {0.73f, 0.58f, 0.31f};
+static bool g_skyCamera = false;    // --sky-camera: SKY category (Remix hides those from ray tracing; for capture tools)
+static bool g_skyBake = true;        // --no-sky-bake. The sky dome (PS f4ee4b33, phyreuvanimationshader) as the game shows it:
+                                     // x = sat(tex cb63 COLOR (cb65 + 1) cb53), y = min(0.3 x + x^0.588, 1), out = 0.5 - 0.5 cos(pi y);
+                                     // COLOR (0.17 .. 0.82 over the dome) is the sunset gradient. Baked per texel (dome rasterised in
+                                     // uv) into an emissive texture of display values; emission = gain (undoes the exposure)
+static float g_skyBakeGain = 2.7f;   // --sky-bake-gain k (tune-63, with the cloud layer composited: 2.2 9.9, 2.7 9.3, 3.3 9.5; before the layer 1.75, tune-30/31)
+static float g_skyDomeGain = 1.0f;   // --sky-dome-gain k
+static bool g_skyDome = true;        // --no-sky-dome: the lit-shader sky (kind 2) as a Remix dome light; off = baked onto the dome mesh
+static bool g_skyLayerBake = true;   // --no-sky-layer-bake: composite the blended horizon/cloud layer into the dome bake
+static uint32_t g_skyBakeW = 2048;   // --sky-bake-w w: decoded source mip width (the bake covers the dome's u range, <= 8192 wide)
+static float g_chrAmbient = 0.1f;    // --chr-ambient k (runs/tune-46: 0 11.5, 0.05 11.1, 0.1 10.8, 0.2 10.8): characters emit texture x k (the game adds ambient 0.28 x tex to
+                                     // every character pixel, cb26 + cb30 + cb31; backs facing away from the lights stay lit)
+static float g_skyEmissive = 1.6f;  // --sky-emissive X: the sky dome is drawn as an emissive shell (1.6 = 0.8 x 2^1.0 for EV -1.4, runs/tune-27.txt)
+static float g_fxIntensity = 4.0f;  // --fx-intensity X: emission of additive effects (2 at EV -0.4, x 2^1.0 for EV -1.4; NOTES step 14)
+static float g_fxAlbedo = 1.0f;     // --fx-albedo g: effect albedo = texture x grey g (experiment: TFactor ops hide the effect)
+static bool g_fxAlpha2x = true;     // --fx-alpha1x: effect alpha = tex.a x COLOR0.a (game: x 2)
+static float g_fxAlphaGamma = 2.2f; // --fx-alpha-gamma g: vertex alpha' = (2a)^g / 2. The game adds a * colour in display (gamma)
+                                    // space; Remix adds linear radiance, which shows faint layers ~a^(1/2.2) bright
+static int g_fxMode = 4;            // --fx-mode (experiments): 0 albedo tex x COLOR0 only, 1 black albedo + emissive texture,
+                                    // 2 albedo + emissive texture, 3 white albedo + emissive constant (COLOR0 x texture tint),
+                                    // 4 albedo = texture, emissive constant = COLOR0 (Remix: blended emission = albedo x emissive)
+static bool g_ui = true;            // --no-ui: skip the 2D overlay (credits)
+static bool g_lightsAlways = false; // --lights-always (experiment): scene lights also on black / overlay-only frames
+// GPU page fault after fades (11 Dec, NOTES step 29). Remix 1.6.1 skips its scene update when a frame has a camera but no
+// instance (SceneManager::prepareSceneData returns before the TLAS build), still path traces, and so traverses the previous
+// TLAS while it frees that TLAS's BLASes over the next frames: MMU fault in ray traversal, VK_ERROR_DEVICE_LOST, as soon as
+// the freed memory is unmapped. Faded-to-black frames (camera only) were exactly that. One far-away triangle drawn with
+// every camera keeps the scene update running. --no-keeper turns it off (to reproduce the fault).
+static bool g_keeper = true;
+// The game's 2D layer (menus, dialogue text, movies, fades). The hook leaves the 3D draws out of the game's own frame and
+// sends what remains of its backbuffer (REC_UI, stream version 4); UiLayer draws it as one D3D9 quad with an identity
+// (= orthographic) projection and no depth write, which Remix takes for UI: it injects the path-traced image at that draw
+// and rasterizes the quad on top at output resolution, after tonemapping. The host's own overlay emulation (UiKind
+// instances) and its exposure fade are off while a game sends the layer.
+static bool g_uiLayerHost = true;    // --no-ui-layer: start Remix without our own D3D9 device (no layer; old overlay emulation)
+static bool g_uiFromGame = false;    // the connected game sends REC_UI
+// The game's alpha channel is not coverage (its post passes write 187 / 255 into it and glyph quads overwrite each other's:
+// runs\ui-00750.rgba, 11 Dec 2026), so the default keys on black: the layer is the game's 2D picture over black, i.e.
+// premultiplied colour, and alpha = (max of r g b)^gamma. Bright text and panels are solid, black is see-through, dark
+// translucent boxes stay faint. A black fade quad is invisible this way, so the exposure fade stays on (Fade::Apply).
+static int g_uiAlphaMode = 1;        // --ui-alpha m: 0 the game's alpha as sent, 1 keyed on black, 2 opaque (the game's whole frame)
+static float g_uiAlphaGamma = 0.6f;  // --ui-alpha-gamma g (mode 1): < 1 makes mid-bright pixels more solid (darker glyph edges)
+static std::string g_testUi;         // --test-ui file.rgba (replay): draw this layer (a hook dump: runs\ui-NNNNN.rgba)
+// --test-black P,N[,M] (replay): of every P Remix frames the last N are camera-only like a fade to black; the first M of
+// those are sent without a camera (a game frame with no draws at all).
+static int g_testBlackP = 0, g_testBlackN = 0, g_testBlackNoCam = 0;
+// --test-churn K (replay): rebuild the frame every K Remix frames like the live path does per game frame (new transient
+// meshes, the old ones destroyed after the next Present); a --test-black stretch then starts with an empty game frame.
+static int g_testChurn = 0;
+static int g_uiKinds = 14;          // --ui-kinds mask: overlay kinds drawn (bit 1 << kind: 1 credits, 2 logo, 3 boot notice)
+static float g_uiDistance = 1.5f;   // --ui-distance d: the overlay is placed on a plane d units in front of the camera
+static int g_uiMode = 1;            // --ui-mode: 0 like effects (emissive constant; Remix drops the texture colour: yellow titles
+                                    // turn white), 1 emissive texture = the glyph atlas (overlay COLOR0 is a uniform 1.0)
+static float g_uiIntensity = 2.64f;  // --ui-intensity X: overlay emission (tuned 1.0 at exposure 0; 2.64 = 2^1.4 for EV -1.4)
+static float g_fxDebugColor[3] = {-1, -1, -1};   // --fx-debug-color r g b: every effect material gets this emissive constant
+static bool g_fxTint = true;        // effect colour x the texture's alpha-weighted mean colour (Remix's blended emission ignores
+                                    // the albedo's colour: the orange campfire glow sprite has white COLOR0, orange texture)
+static bool g_fxHue = true;         // effect colour = hue (rgb / max of 2 COLOR0) + brightness level (max) as intensity;
+                                    // --fx-clamp: old min(2 COLOR0, 1) per channel (orange fire turned pale yellow / pink-white)
+static float g_fogBankGain = 1.0f;   // --fog-bank-gain k: the fog banks' display step x k (4: by eye and regions against the game, test frame 2642; additive on our darker background under-delivers at 1)
+static bool g_fogBanks = true;      // --no-fog-banks: the vfxdefault a377bbac billboards (SRC_ALPHA / INV_SRC_ALPHA; the ruins' drifting fog banks)
+static float g_fxBg = -2.0f;        // --fx-bg B (-2 auto from the scene's fog colour, 0 off): display level behind un-baked effects, see MakeFxMesh
+static bool g_glowSheets = true;    // --no-glow-sheets: skip the perspective vfxdefaultshader draws (the glitter / shimmer sheets over
+                                    // the far ruins at 1820; baked, runs/tune-53: 1820 15.1 -> 13.5. Not the sun halo: replay-glow1.png)
+static bool g_effects = true;       // --no-effects: skip the additive effect draws (flames, sparkles)
+static bool g_skyLayers = false;    // --sky-layers: also draw the blended horizon/cloud layers of the sky (as emissive they show as a hard slab)
+// Water (phyrewatershader.fx: PS samples the scene copy "ColorBuffer" in t0 for refraction, two scrolling normal maps, a cube
+// map). Seen 11 Dec 2026 in the Submerged Ruins as a flat white glowing sheet: t0 is a render target (no texture file ->
+// white albedo) and the sheet is wider than kSkyExtent, so it was drawn as emissive sky. Now a Remix translucent material:
+// refracts and reflects the path-traced scene itself; what lies below is tinted with depth (transmittance colour at
+// --water-dist world units; 1 unit ~ 10 cm).
+static bool g_water = true;                             // --no-water: as before
+static float g_waterColor[3] = {0.30f, 0.42f, 0.45f};   // --water-color r g b
+static float g_waterDist = 25.0f, g_waterIor = 1.33f;   // --water-dist d, --water-ior n
+static bool g_waterScroll = true;                       // --no-water-scroll: rebuild the sheet every frame with the shader's UV scroll (o3.xy = v5 + cb68.xy x GlobalTime)
+static float g_waterRipple = 1.0f;                      // --water-ripple k: strength of the game's ripple normal map (0 = flat mirror)
+static int g_waterFlip = 1;                             // --water-flip 0|1: reverse the sheet's triangle winding. Remix takes the
+                                                        // winding's front as the outside (air): the wrong way round the camera
+                                                        // counts as under water and the sheet is a total-reflection mirror
+static const float kSkyExtent = 4000.0f;   // a draw wider than this (world units, ~10 cm) is sky dome / horizon layer
+
+// ------------------------------------------------------------------ scene store
+struct Shader { uint32_t id = 0; bool ps = false; uint64_t hash = 0; int32_t cbSize = -1, scene = -1, world = -1, worldView = -1, wvp = -1, viewProj = -1, bones = -1, bonesSize = 0, cloth = -1, lgtVec = -1, lgtClr = -1, alphaThr = -1; std::string inputs, binds; };
+static bool IsWaterPs(const Shader* p) { return p && p->ps && p->binds.find("ColorBuffer:t0") != std::string::npos && p->binds.find("NormalMapSampler:t") != std::string::npos; }
+static int BindSlot(const Shader* p, const char* name) {   // "name:tN" in the shader's bind list -> N, else -1
+    if (!p) return -1;
+    std::string k = std::string(name) + ":t"; size_t at = 0;
+    while ((at = p->binds.find(k, at)) != std::string::npos) { if (at == 0 || p->binds[at - 1] == ' ') return atoi(p->binds.c_str() + at + k.size()); at++; }
+    return -1;
+}
+struct Buf { uint32_t id = 0, ver = 0, bind = 0, usage = 0, size = 0; std::vector<uint8_t> data; };
+struct Sub { uint32_t w, h, rowBytes, rows, size; };
+struct Tex { uint32_t id = 0, w = 0, h = 0, mips = 0, arr = 0, fmt = 0, bind = 0, misc = 0; std::vector<Sub> subs; std::vector<uint8_t> data; };
+struct Draw { CapDrawRec r; std::vector<uint8_t> vsCb, psCb; };
+
+static uint32_t U32(const uint8_t* q) { uint32_t v; memcpy(&v, q, 4); return v; }
+
+struct Scene {
+    bool live = false;                    // live: buffers are kept at version 0 and patched in place
+    uint32_t version = 3, frame = 0, bbw = 1280, bbh = 720;
+    std::map<uint32_t, Shader> shaders;
+    std::map<uint32_t, std::vector<LayoutElem>> layouts;
+    std::map<std::pair<uint32_t, uint32_t>, Buf> bufs;
+    std::map<std::pair<uint32_t, uint32_t>, Buf> dyn;    // live: (id, version) -> what that version holds, for DYNAMIC VB/IB
+    std::map<uint32_t, uint32_t> dynLatest;              // live: id -> newest version
+    std::map<uint32_t, Tex> texs;
+    uint64_t patchBytes = 0, patches = 0, bufBytes = 0, texBytes = 0;
+
+    void Clear() { shaders.clear(); layouts.clear(); bufs.clear(); dyn.clear(); dynLatest.clear(); texs.clear(); patchBytes = patches = bufBytes = texBytes = 0; }
+    const Buf* FindBuf(uint32_t id, uint32_t ver) const {
+        auto it = bufs.find({id, live ? 0u : ver});
+        if (live && it != bufs.end() && it->second.usage == 2) {   // dynamic: the contents of exactly that version (may be partial)
+            auto v = dyn.find({id, ver});
+            return v == dyn.end() ? nullptr : &v->second;
+        }
+        return it == bufs.end() || it->second.data.size() < it->second.size ? nullptr : &it->second;   // no contents = missing
+    }
+    // A resource record. Returns false if the record is not a resource record or is malformed.
+    bool Apply(uint32_t type, const uint8_t* q, uint32_t size) {
+        if (type == REC_SHADER) {
+            const int nOff = SO_COUNT;
+            if (size < 16 + 4 * nOff + 8) return false;
+            Shader s; s.id = U32(q); s.ps = U32(q + 4) != 0; memcpy(&s.hash, q + 8, 8);
+            int32_t o[SO_COUNT]; memcpy(o, q + 16, 4 * nOff);
+            s.cbSize = o[SO_CBSIZE]; s.scene = o[SO_SCENE]; s.world = o[SO_WORLD]; s.worldView = o[SO_WORLDVIEW]; s.wvp = o[SO_WVP]; s.viewProj = o[SO_VIEWPROJ];
+            s.bones = o[SO_BONES]; s.bonesSize = o[SO_BONESSIZE]; s.cloth = o[SO_CLOTHWORLD]; s.lgtVec = o[SO_LGTMATVEC]; s.lgtClr = o[SO_LGTMATCLR]; s.alphaThr = o[SO_ALPHATHRESHOLD];
+            const uint8_t* r = q + 16 + 4 * nOff; const uint8_t* end = q + size;
+            uint32_t l = U32(r); if (r + 4 + l + 4 > end) return false; s.inputs.assign((const char*)r + 4, l); r += 4 + l;
+            l = U32(r); if (r + 4 + l > end) return false; s.binds.assign((const char*)r + 4, l);
+            shaders[s.id] = s;
+        } else if (type == REC_LAYOUT) {
+            if (size < 8) return false;
+            uint32_t id = U32(q), cnt = U32(q + 4);
+            if (8 + (uint64_t)cnt * sizeof(LayoutElem) > size) return false;
+            std::vector<LayoutElem> v(cnt); memcpy(v.data(), q + 8, cnt * sizeof(LayoutElem)); layouts[id] = v;
+        } else if (type == REC_BUFFER) {
+            if (size < 24) return false;
+            Buf b; b.id = U32(q); b.ver = live ? 0 : U32(q + 4); b.bind = U32(q + 8); b.usage = U32(q + 12); b.size = U32(q + 16);
+            uint32_t ds = U32(q + 20); if (24 + (uint64_t)ds > size) return false;
+            b.data.assign(q + 24, q + 24 + ds); bufBytes += ds;
+            bufs[{b.id, b.ver}] = std::move(b);
+        } else if (type == REC_BUFFER_PATCH) {
+            if (size < 20) return false;
+            uint32_t id = U32(q), ver = U32(q + 4), off = U32(q + 8), n = U32(q + 12), flags = U32(q + 16);
+            if (20 + (uint64_t)n > size) return false;
+            auto it = bufs.find({id, 0u}); if (it == bufs.end()) return true;   // unknown buffer (created before we connected)
+            Buf& b = it->second;
+            if ((uint64_t)off + n > b.size) return false;
+            patchBytes += n; patches++;
+            if (b.usage == 2) {   // dynamic: per-version contents
+                auto key = std::make_pair(id, ver);
+                auto v = dyn.find(key);
+                if (v == dyn.end()) {
+                    Buf nb; nb.id = id; nb.ver = ver; nb.bind = b.bind; nb.usage = 2; nb.size = b.size;
+                    auto last = dynLatest.find(id);
+                    if (!(flags & PATCH_DISCARD) && last != dynLatest.end()) { auto pv = dyn.find({id, last->second}); if (pv != dyn.end()) nb.data = pv->second.data; }
+                    v = dyn.emplace(key, std::move(nb)).first;
+                    dynLatest[id] = ver;
+                    while (!dyn.empty()) {   // keep the newest 512 versions of this buffer
+                        auto first = dyn.lower_bound({id, 0u});
+                        if (first == dyn.end() || first->first.first != id || first->first.second + 512 >= ver) break;
+                        dyn.erase(first);
+                    }
+                }
+                if (v->second.data.size() < (size_t)off + n) v->second.data.resize((size_t)off + n, 0);
+                memcpy(v->second.data.data() + off, q + 20, n);
+                return true;
+            }
+            if (b.data.size() < b.size) b.data.resize(b.size, 0);
+            memcpy(b.data.data() + off, q + 20, n);
+        } else if (type == REC_TEXTURE) {
+            if (size < 36) return false;
+            Tex t; t.id = U32(q); t.w = U32(q + 4); t.h = U32(q + 8); t.mips = U32(q + 12); t.arr = U32(q + 16); t.fmt = U32(q + 20);
+            t.bind = U32(q + 24); t.misc = U32(q + 28); uint32_t ns = U32(q + 32);
+            if (36 + (uint64_t)ns * 20 > size) return false;
+            const uint8_t* r = q + 36; size_t total = 0;
+            for (uint32_t i = 0; i < ns; i++) { Sub s; memcpy(&s, r, 20); r += 20; t.subs.push_back(s); total += s.size; }
+            if ((r - q) + total > size) return false;
+            t.data.assign(r, r + total); texBytes += total; texs[t.id] = std::move(t);
+        } else return false;
+        return true;
+    }
+    static bool ParseDraw(const uint8_t* q, uint32_t size, Draw& dr) {
+        if (size < sizeof(CapDrawRec)) return false;
+        memcpy(&dr.r, q, sizeof(CapDrawRec));
+        if (sizeof(CapDrawRec) + (uint64_t)dr.r.vsCbSize + dr.r.psCbSize > size) return false;
+        const uint8_t* r = q + sizeof(CapDrawRec);
+        dr.vsCb.assign(r, r + dr.r.vsCbSize); r += dr.r.vsCbSize; dr.psCb.assign(r, r + dr.r.psCbSize);
+        return true;
+    }
+    const Shader* VS(const Draw& d) const { auto it = shaders.find(d.r.vsId); return it == shaders.end() ? nullptr : &it->second; }
+    const Shader* PS(const Draw& d) const { auto it = shaders.find(d.r.psId); return it == shaders.end() ? nullptr : &it->second; }
+    bool IsMain3D(const Draw& d) const {
+        const Shader* v = VS(d);
+        return v && v->scene >= 0 && d.r.hasDsv && d.r.rtW == bbw && d.r.rtH == bbh && (d.r.kind == 0 || d.r.kind == 2) && d.r.topo == 4 && UiKind(d) != 2;
+    }
+    // Additive effects of the main pass (vfxadditiveshader.fx: campfire flames, embers, sparkles): no scene struct, World +
+    // WorldViewProjection, effect texture in t1 (t0 = depth for soft particles). PS: a = tex.a * 2 COLOR0.a,
+    // rgb = a * min(tex.rgb * 2 COLOR0.rgb, 1), blended ONE/ONE or SRC_ALPHA/ONE.
+    bool IsEffect(const Draw& d) const {
+        const Shader* v = VS(d); const Shader* p = PS(d);
+        if (!v || !p || v->scene >= 0 || v->world < 0 || !d.r.blendEnable || !d.r.hasDsv || d.r.rtW != bbw || d.r.rtH != bbh) return false;
+        if (!(d.r.kind == 0 || d.r.kind == 2) || d.r.topo != 4) return false;
+        if (p->hash == 0xdcd859b2e33c28a2ULL || p->hash == 0xb08d6ba085560253ULL) return true;
+        // the comets' ribbons at 1000 (VS fa99e5d0: o1 = 2 COLOR, depth test off): vfxetnbledingzwritenclipshader 50411134
+        // (same math as dcd859b2, ONE/ONE) and vfxnoiseblurshaderadditive dc8d087b (tex x 2 COLOR, SRC_ALPHA/ONE)
+        if (p->hash == 0x5041113418efdc4aULL || p->hash == 0xdc8d087b034b49f9ULL) return true;
+        // vfxdefaultshader a377bbac (tex x 2 COLOR, SRC_ALPHA / INV_SRC_ALPHA, soft particles): the Submerged Ruins' fog banks,
+        // 144 billboards ~286 wide standing on the water, alpha 0..0.23 rising and falling. Drawn additive (see MakeFxMesh).
+        if (g_fogBanks && p->hash == 0xa377bbac22c47c36ULL && d.r.srcBlend == 5 && d.r.destBlend == 6) return true;
+        // vfxdefaultshader (premultiplied ONE / INV_SRC_ALPHA, same colour math): the sunset glow sheets. Drawn additive
+        // (their darkening part is lost); --no-glow-sheets to skip. Orthographic ones are the overlay (IsUI).
+        return g_glowSheets && p->hash == 0xa7f564f9729de741ULL && !IsUI(d);
+    }
+    // 2D overlay (intro credits, logos): VS 701 / PS 713 (a7f564f9729de741) with an orthographic WorldViewProjection
+    // (row 3 = 0 0 0 1), glyph quads from a font atlas in t1, premultiplied blend, drawn last onto the backbuffer.
+    // Kinds: 1 vfxdefault glyphs (credits; texture t1), 2 phyreprerenderedshader quad with orthographic WVP (FFX logo at
+    // boot, 2048^2 BC1 layers; texture t0; has a scene struct, so it must not count as a 3D draw), 3 the engine's 2D sprite
+    // VS 96a928ed381d65c1 (boot auto-save notice: one RGBA8 glyph texture per quad in t0; cb0 "para": pixel = c0/c1 . pos,
+    // uv = c3/c4 . pos, NDC = c5/c6 . pixel + c7, colour = PS cb0[0]).
+    int UiKind(const Draw& d) const {
+        const Shader* v = VS(d); const Shader* p = PS(d);
+        if (!v || !p || !d.r.blendEnable || d.r.rtW != bbw || d.r.rtH != bbh) return 0;
+        if (!(d.r.kind == 0 || d.r.kind == 2) || d.r.topo != 4) return 0;
+        if (v->hash == 0x96a928ed381d65c1ULL) return d.vsCb.size() >= 128 ? 3 : 0;
+        int kind = p->hash == 0xa7f564f9729de741ULL && v->scene < 0 ? 1 : v->hash == 0x09d9c35315771609ULL ? 2 : 0;
+        if (!kind || v->wvp < 0 || v->wvp + 64 > (int)d.vsCb.size()) return 0;
+        const float* M = (const float*)(d.vsCb.data() + v->wvp);
+        return fabsf(M[12]) < 1e-6f && fabsf(M[13]) < 1e-6f && fabsf(M[14]) < 1e-6f && fabsf(M[15] - 1) < 1e-6f ? kind : 0;
+    }
+    bool IsUI(const Draw& d) const { return UiKind(d) != 0; }
+};
+
+static bool LoadCapture(const char* path, Scene& sc, std::vector<Draw>& draws) {
+    FILE* f = fopen(path, "rb"); if (!f) return false;
+    _fseeki64(f, 0, SEEK_END); long long n = _ftelli64(f); _fseeki64(f, 0, SEEK_SET);
+    std::vector<uint8_t> d((size_t)n); fread(d.data(), 1, d.size(), f); fclose(f);
+    const uint8_t* p = d.data(); const uint8_t* end = p + d.size();
+    if (n < 20 || U32(p) != FFXC_MAGIC) return false;
+    sc.version = U32(p + 4); sc.frame = U32(p + 8); sc.bbw = U32(p + 12); sc.bbh = U32(p + 16); p += 20;
+    if (sc.version < 3) { Log("capture version %u is too old (need 3): recapture it", sc.version); return false; }
+    while (p + 8 <= end) {
+        uint32_t type = U32(p), size = U32(p + 4); p += 8;
+        const uint8_t* q = p; p += size;
+        if (p > end) break;
+        if (type == REC_DRAW) { Draw dr; if (Scene::ParseDraw(q, size, dr)) draws.push_back(std::move(dr)); }
+        else sc.Apply(type, q, size);
+    }
+    return true;
+}
+
+// ------------------------------------------------------------------ vertex decode
+static float Half(uint16_t h) {
+    uint32_t s = (h >> 15) & 1, e = (h >> 10) & 31, m = h & 1023, f;
+    if (e == 0) { if (m == 0) f = s << 31; else { e = 127 - 15 + 1; while (!(m & 1024)) { m <<= 1; e--; } m &= 1023; f = (s << 31) | (e << 23) | (m << 13); } }
+    else if (e == 31) f = (s << 31) | 0x7f800000 | (m << 13);
+    else f = (s << 31) | ((e - 15 + 127) << 23) | (m << 13);
+    float r; memcpy(&r, &f, 4); return r;
+}
+struct Attr { const uint8_t* data = nullptr; size_t size = 0; uint32_t stride = 0, off = 0, fmt = 0; bool ok = false; };
+
+static Attr FindAttr(const Scene& c, const Draw& d, const char* sem, uint32_t idx, bool* missing = nullptr) {
+    Attr a; auto lit = c.layouts.find(d.r.layoutId); if (lit == c.layouts.end()) return a;
+    for (auto& e : lit->second) {
+        if (_stricmp(e.sem, sem) != 0 || e.semIdx != idx || e.slot >= 8) continue;
+        const Buf* b = c.FindBuf(d.r.vb[e.slot], d.r.vbVer[e.slot]);
+        if (!b) { if (missing) *missing = true; return a; }
+        a.data = b->data.data(); a.size = b->data.size(); a.stride = d.r.stride[e.slot]; a.off = d.r.vbOff[e.slot] + e.off; a.fmt = e.fmt; a.ok = a.stride > 0;
+        return a;
+    }
+    return a;
+}
+static bool Fetch(const Attr& a, uint32_t v, float o[4]) {
+    o[0] = o[1] = o[2] = 0; o[3] = 1;
+    size_t p = (size_t)v * a.stride + a.off;
+    auto f32 = [&](int n) { if (p + 4 * n > a.size) return false; memcpy(o, a.data + p, 4 * n); return true; };
+    auto get = [&](size_t q) { return a.data[q]; };
+    switch (a.fmt) {
+    case 2: return f32(4);
+    case 6: return f32(3);
+    case 16: return f32(2);
+    case 41: return f32(1);
+    case 10: case 34: { int n = a.fmt == 10 ? 4 : 2; if (p + 2 * n > a.size) return false; for (int i = 0; i < n; i++) { uint16_t h; memcpy(&h, a.data + p + 2 * i, 2); o[i] = Half(h); } return true; }
+    case 30: case 32: if (p + 4 > a.size) return false; for (int i = 0; i < 4; i++) o[i] = a.fmt == 32 ? (float)(int8_t)get(p + i) : (float)get(p + i); return true;
+    case 28: if (p + 4 > a.size) return false; for (int i = 0; i < 4; i++) o[i] = get(p + i) / 255.0f; return true;
+    case 87: if (p + 4 > a.size) return false; o[0] = get(p + 2) / 255.0f; o[1] = get(p + 1) / 255.0f; o[2] = get(p) / 255.0f; o[3] = get(p + 3) / 255.0f; return true;
+    case 31: if (p + 4 > a.size) return false; for (int i = 0; i < 4; i++) o[i] = std::max(-1.0f, (int8_t)get(p + i) / 127.0f); return true;
+    case 13: case 37: { int n = a.fmt == 13 ? 4 : 2; if (p + 2 * n > a.size) return false; for (int i = 0; i < n; i++) { int16_t s; memcpy(&s, a.data + p + 2 * i, 2); o[i] = std::max(-1.0f, s / 32767.0f); } return true; }
+    case 11: case 35: { int n = a.fmt == 11 ? 4 : 2; if (p + 2 * n > a.size) return false; for (int i = 0; i < n; i++) { uint16_t s; memcpy(&s, a.data + p + 2 * i, 2); o[i] = s / 65535.0f; } return true; }
+    default: return false;
+    }
+}
+
+// ------------------------------------------------------------------ DDS
+static int g_texMips = 99;   // --tex-mips n: write at most n mips (1 = mip 0 only; probe for blurry textures)
+// Scale a block-compressed colour block's endpoints (RGB565) by k: every texel scales by k (clamped), in the texture's
+// own (gamma) space, as the game's shaders do. BC1 keeps its mode: when the endpoint order flips the endpoints swap and
+// the indices are remapped; equal endpoints in a 4-colour block select endpoint 0 everywhere.
+static void ScaleColorBlock(uint8_t* b, float k, bool bc1) {
+    uint16_t c0, c1; uint32_t ix; memcpy(&c0, b, 2); memcpy(&c1, b + 2, 2); memcpy(&ix, b + 4, 4);
+    auto sc = [k](uint16_t c) {
+        uint32_t r = std::min(31L, lroundf((c >> 11) * k)), g = std::min(63L, lroundf(((c >> 5) & 63) * k)), bl = std::min(31L, lroundf((c & 31) * k));
+        return (uint16_t)(r << 11 | g << 5 | bl);
+    };
+    uint16_t n0 = sc(c0), n1 = sc(c1);
+    if (bc1) {
+        bool four = c0 > c1;
+        if (four) {
+            if (n0 < n1) { std::swap(n0, n1); ix ^= 0x55555555u; }                  // palette 0<->1, 2<->3
+            else if (n0 == n1) ix = 0;
+        } else if (n0 > n1) {                                                       // 3-colour + transparent: 0<->1 only
+            std::swap(n0, n1); uint32_t o = 0;
+            for (int i = 0; i < 16; i++) { uint32_t v = ix >> (2 * i) & 3; if (v < 2) v ^= 1; o |= v << (2 * i); }
+            ix = o;
+        }
+    }
+    memcpy(b, &n0, 2); memcpy(b + 2, &n1, 2); memcpy(b + 4, &ix, 4);
+}
+static bool ScaleTexData(const Tex& t, float k, std::vector<uint8_t>& out) {
+    out = t.data;
+    switch (t.fmt) {
+    case 71: case 72: for (size_t o = 0; o + 8 <= out.size(); o += 8) ScaleColorBlock(&out[o], k, true); return true;
+    case 74: case 75: case 77: case 78: for (size_t o = 0; o + 16 <= out.size(); o += 16) ScaleColorBlock(&out[o + 8], k, false); return true;
+    case 28: case 29: case 87: case 91:
+        for (size_t o = 0; o + 4 <= out.size(); o += 4) for (int c = 0; c < 3; c++) out[o + c] = (uint8_t)std::min(255L, lroundf(out[o + c] * k));
+        return true;
+    default: return false;
+    }
+}
+static bool WriteDds(const std::wstring& path, const Tex& t, float scale = 1.0f) {
+    uint32_t fourcc = 0, flagsPf = 0, bits = 0, rm = 0, gm = 0, bm = 0, am = 0;
+    switch (t.fmt) {
+    case 71: case 72: fourcc = '1TXD'; break;                // BC1 'DXT1'
+    case 74: case 75: fourcc = '3TXD'; break;                // BC2 'DXT3'
+    case 77: case 78: fourcc = '5TXD'; break;                // BC3 'DXT5'
+    case 80: fourcc = '1ITA'; break;                         // BC4 'ATI1'
+    case 83: fourcc = '2ITA'; break;                         // BC5 'ATI2'
+    case 28: case 29: flagsPf = 0x41; bits = 32; rm = 0xff; gm = 0xff00; bm = 0xff0000; am = 0xff000000; break;
+    case 87: case 91: flagsPf = 0x41; bits = 32; rm = 0xff0000; gm = 0xff00; bm = 0xff; am = 0xff000000; break;
+    default: return false;
+    }
+    if (t.subs.empty()) return false;
+    if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) return true;   // name = content hash: already written
+    FILE* f = _wfopen(path.c_str(), L"wb"); if (!f) return false;
+    uint32_t mips = std::min<uint32_t>(std::min<uint32_t>(t.mips, (uint32_t)t.subs.size()), (uint32_t)g_texMips);
+    uint32_t h[32] = {};
+    h[0] = 124; h[1] = 0x1 | 0x2 | 0x4 | 0x1000 | 0x20000 | (fourcc ? 0x80000 : 0x8);
+    h[2] = t.h; h[3] = t.w; h[4] = fourcc ? t.subs[0].size : t.subs[0].rowBytes; h[6] = mips;
+    h[18] = 32; h[19] = fourcc ? 0x4 : flagsPf; h[20] = fourcc; h[21] = bits; h[22] = rm; h[23] = gm; h[24] = bm; h[25] = am;
+    h[26] = 0x1000 | (mips > 1 ? 0x400008 : 0);
+    fwrite("DDS ", 1, 4, f); fwrite(h, 4, 31, f);
+    std::vector<uint8_t> scaled; const uint8_t* src = t.data.data();
+    if (scale != 1.0f && ScaleTexData(t, scale, scaled)) src = scaled.data();
+    size_t off = 0;
+    for (uint32_t m = 0; m < mips; m++) { fwrite(src + off, 1, t.subs[m].size, f); off += t.subs[m].size; }
+    fclose(f);
+    return true;
+}
+
+// Effect bake helpers. BakeLevel: emission levels of baked effect pieces, 0.25 x 2^(L/2) for L = 0..15 (0.25 .. 45).
+static float BakeLevel(uint32_t L) { return 0.25f * powf(2.0f, 0.5f * (float)L); }
+// One small mip of a texture decoded to float RGBA (BC1/2/3, RGBA8/BGRA8), for evaluating effect draws on the CPU.
+struct DecTex { uint32_t w = 0, h = 0; std::vector<float> px; };
+// Alpha-weighted box filter (f x f): rgb = sum(rgb a) / sum(a), a = mean(a). Effect colour without single-texel speckle hue.
+static DecTex AlphaWeighted(const DecTex& d, uint32_t f) {
+    DecTex o; o.w = std::max(1u, d.w / f); o.h = std::max(1u, d.h / f); o.px.assign((size_t)o.w * o.h * 4, 0.0f);
+    for (uint32_t y = 0; y < o.h; y++) for (uint32_t x = 0; x < o.w; x++) {
+        double acc[4] = {0, 0, 0, 0}; uint32_t n = 0;
+        for (uint32_t yy = y * f; yy < std::min(d.h, (y + 1) * f); yy++) for (uint32_t xx = x * f; xx < std::min(d.w, (x + 1) * f); xx++) {
+            const float* q = &d.px[((size_t)yy * d.w + xx) * 4]; for (int k = 0; k < 3; k++) acc[k] += q[k] * q[3]; acc[3] += q[3]; n++; }
+        float* r = &o.px[((size_t)y * o.w + x) * 4];
+        for (int k = 0; k < 3; k++) r[k] = acc[3] > 1e-6 ? (float)(acc[k] / acc[3]) : 0.0f;
+        r[3] = n ? (float)(acc[3] / n) : 0.0f;
+    }
+    return o;
+}
+static bool DecodeMip(const Tex& t, uint32_t maxW, DecTex& out, int mipIndex = -1) {   // mipIndex >= 0: that mip
+    if (t.subs.empty()) return false;
+    size_t off = 0; uint32_t m = 0;
+    if (mipIndex >= 0) { if (mipIndex >= (int)t.subs.size()) return false; while ((int)m < mipIndex) { off += t.subs[m].size; m++; } }
+    else while (m + 1 < t.subs.size() && t.subs[m].w > maxW) { off += t.subs[m].size; m++; }
+    const Sub& s = t.subs[m];
+    if (off + s.size > t.data.size() || !s.w || !s.h) return false;
+    const uint8_t* p = t.data.data() + off;
+    out.w = s.w; out.h = s.h; out.px.assign((size_t)s.w * s.h * 4, 0.0f);
+    auto put = [&](uint32_t x, uint32_t y, float r, float g, float b, float a) {
+        if (x >= out.w || y >= out.h) return; float* o = &out.px[((size_t)y * out.w + x) * 4]; o[0] = r; o[1] = g; o[2] = b; o[3] = a; };
+    auto c565 = [](uint16_t c, float* o) { o[0] = ((c >> 11) & 31) / 31.0f; o[1] = ((c >> 5) & 63) / 63.0f; o[2] = (c & 31) / 31.0f; };
+    bool bc1 = t.fmt == 71 || t.fmt == 72, bc2 = t.fmt == 74 || t.fmt == 75, bc3 = t.fmt == 77 || t.fmt == 78;
+    if (bc1 || bc2 || bc3) {
+        uint32_t bw = (s.w + 3) / 4, bh = (s.h + 3) / 4, bs = bc1 ? 8 : 16;
+        if ((size_t)bw * bh * bs > s.size) return false;
+        for (uint32_t i = 0; i < bw * bh; i++) {
+            const uint8_t* b = p + (size_t)i * bs;
+            float alpha[16];
+            if (bc2) for (int k = 0; k < 16; k++) alpha[k] = ((b[k / 2] >> ((k & 1) * 4)) & 15) / 15.0f;
+            else if (bc3) {
+                float a0 = b[0] / 255.0f, a1 = b[1] / 255.0f, pal[8] = {a0, a1};
+                if (b[0] > b[1]) for (int k = 1; k < 7; k++) pal[k + 1] = ((7 - k) * a0 + k * a1) / 7.0f;
+                else { for (int k = 1; k < 5; k++) pal[k + 1] = ((5 - k) * a0 + k * a1) / 5.0f; pal[6] = 0; pal[7] = 1; }
+                uint64_t bits = 0; for (int k = 0; k < 6; k++) bits |= (uint64_t)b[2 + k] << (8 * k);
+                for (int k = 0; k < 16; k++) alpha[k] = pal[(bits >> (3 * k)) & 7];
+            } else for (int k = 0; k < 16; k++) alpha[k] = 1;
+            const uint8_t* c = bc1 ? b : b + 8;
+            uint16_t e0 = (uint16_t)(c[0] | c[1] << 8), e1 = (uint16_t)(c[2] | c[3] << 8);
+            float col[4][3]; c565(e0, col[0]); c565(e1, col[1]);
+            bool four = !bc1 || e0 > e1;
+            for (int ch = 0; ch < 3; ch++) {
+                col[2][ch] = four ? (2 * col[0][ch] + col[1][ch]) / 3 : (col[0][ch] + col[1][ch]) / 2;
+                col[3][ch] = four ? (col[0][ch] + 2 * col[1][ch]) / 3 : 0;
+            }
+            uint32_t ix = c[4] | c[5] << 8 | c[6] << 16 | (uint32_t)c[7] << 24;
+            uint32_t bx = (i % bw) * 4, by = (i / bw) * 4;
+            for (int k = 0; k < 16; k++) {
+                int ci = (ix >> (2 * k)) & 3; float a = alpha[k]; if (bc1 && !four && ci == 3) a = 0;
+                put(bx + (k & 3), by + (k >> 2), col[ci][0], col[ci][1], col[ci][2], a);
+            }
+        }
+        return true;
+    }
+    if (t.fmt == 28 || t.fmt == 29 || t.fmt == 87 || t.fmt == 91) {
+        bool bgr = t.fmt == 87 || t.fmt == 91;
+        if ((size_t)s.rowBytes * (s.h - 1) + (size_t)s.w * 4 > s.size) return false;
+        for (uint32_t y = 0; y < s.h; y++) for (uint32_t x = 0; x < s.w; x++) {
+            const uint8_t* q = p + (size_t)y * s.rowBytes + x * 4;
+            put(x, y, q[bgr ? 2 : 0] / 255.0f, q[1] / 255.0f, q[bgr ? 0 : 2] / 255.0f, q[3] / 255.0f);
+        }
+        return true;
+    }
+    return false;
+}
+// Bilinear sample; uv outside [0, 1] wraps, the edge texels clamp.
+
+// Emission mask of an effect texture for the baked pieces: colour white, alpha = tex.a x max(tex.rgb), every mip, as
+// uncompressed BGRA8. Remix emits an emissive-blend surface's albedo (x the emissive constant), and the instance's texture
+// stage multiplies in the vertex colour (the piece's hue): additive sprites keep their shape in the colour (alpha 1, black
+// outside: their quads showed as squares with alpha alone), glitter sheets in the alpha; this mask covers both.
+static bool g_fxMaskLinear = false, g_fxMaskOneMip = false;   // --fx-mask-one-mip: no mip chain (test)   // --fx-mask-linear: mask alpha = tex.a x max rgb (else its square root)
+static bool WriteMaskDds(const std::wstring& path, const Tex& t) {
+    if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) return true;   // name = content hash
+    std::vector<DecTex> mips;
+    for (size_t k = 0; k < t.subs.size(); k++) {
+        DecTex d; if (!DecodeMip(t, 0, d, (int)k) || d.w != t.subs[k].w || d.h != t.subs[k].h) break;   // by index: 512 x 2048 ends 1 x 4, 1 x 2, 1 x 1
+        mips.push_back(std::move(d));
+        if (g_fxMaskOneMip) break;
+    }
+    if (mips.empty()) return false;
+    FILE* f = _wfopen(path.c_str(), L"wb"); if (!f) return false;
+    uint32_t h[31] = {};
+    h[0] = 124; h[1] = 0x1 | 0x2 | 0x4 | 0x8 | 0x1000 | 0x20000; h[2] = mips[0].h; h[3] = mips[0].w; h[4] = mips[0].w * 4; h[6] = (uint32_t)mips.size();
+    h[18] = 32; h[19] = 0x41; h[21] = 32; h[22] = 0xff0000; h[23] = 0xff00; h[24] = 0xff; h[25] = 0xff000000;
+    h[26] = 0x1000 | (mips.size() > 1 ? 0x400008 : 0);
+    fwrite("DDS ", 1, 4, f); fwrite(h, 4, 31, f);
+    std::vector<uint8_t> row;
+    for (const DecTex& d : mips) {
+        row.resize((size_t)d.w * 4);
+        for (uint32_t y = 0; y < d.h; y++) {
+            for (uint32_t x = 0; x < d.w; x++) {
+                const float* q = &d.px[((size_t)y * d.w + x) * 4];
+                float a = std::max(0.0f, q[3] * std::max(q[0], std::max(q[1], q[2]))); if (!g_fxMaskLinear) a = sqrtf(a);
+                uint8_t* o = &row[(size_t)x * 4]; o[0] = o[1] = o[2] = 255; o[3] = (uint8_t)std::min(255.0f, std::max(0.0f, a * 255.0f + 0.5f));
+            }
+            fwrite(row.data(), 1, row.size(), f);
+        }
+    }
+    fclose(f);
+    return true;
+}
+static void SampleTex(const DecTex& d, float u, float v, float o[4]) {
+    if (u < 0 || u > 1) u -= floorf(u);
+    if (v < 0 || v > 1) v -= floorf(v);
+    float x = u * d.w - 0.5f, y = v * d.h - 0.5f;
+    int x0 = (int)floorf(x), y0 = (int)floorf(y); float fx = x - x0, fy = y - y0;
+    auto at = [&](int xx, int yy) { xx = std::min(std::max(xx, 0), (int)d.w - 1); yy = std::min(std::max(yy, 0), (int)d.h - 1); return &d.px[((size_t)yy * d.w + xx) * 4]; };
+    const float *a = at(x0, y0), *b = at(x0 + 1, y0), *c = at(x0, y0 + 1), *e = at(x0 + 1, y0 + 1);
+    for (int k = 0; k < 4; k++) o[k] = (a[k] * (1 - fx) + b[k] * fx) * (1 - fy) + (c[k] * (1 - fx) + e[k] * fx) * fy;
+}
+
+// Alpha-weighted average colour of a texture (one small mip): sum(rgb * a) / sum(a). Additive effects multiply their
+// texture rgb by alpha; the effect material can only carry a constant emissive colour, so this tints it per texture.
+static bool TexTint(const Tex& t, float out[3]) {
+    out[0] = out[1] = out[2] = 1;
+    if (t.subs.empty()) return false;
+    size_t off = 0; uint32_t m = 0;
+    while (m + 1 < t.subs.size() && t.subs[m].w > 64) { off += t.subs[m].size; m++; }
+    const Sub& s = t.subs[m];
+    if (off + s.size > t.data.size()) return false;
+    const uint8_t* p = t.data.data() + off;
+    double acc[3] = {0, 0, 0}, aw = 0;
+    auto add = [&](float r, float g, float b, float a) { acc[0] += r * a; acc[1] += g * a; acc[2] += b * a; aw += a; };
+    auto c565 = [](uint16_t c, float* o) { o[0] = ((c >> 11) & 31) / 31.0f; o[1] = ((c >> 5) & 63) / 63.0f; o[2] = (c & 31) / 31.0f; };
+    bool bc1 = t.fmt == 71 || t.fmt == 72, bc2 = t.fmt == 74 || t.fmt == 75, bc3 = t.fmt == 77 || t.fmt == 78;
+    if (bc1 || bc2 || bc3) {
+        uint32_t bw = (s.w + 3) / 4, bh = (s.h + 3) / 4, bs = bc1 ? 8 : 16;
+        if ((size_t)bw * bh * bs > s.size) return false;
+        for (uint32_t i = 0; i < bw * bh; i++) {
+            const uint8_t* b = p + (size_t)i * bs;
+            float alpha[16];
+            if (bc2) for (int k = 0; k < 16; k++) alpha[k] = ((b[k / 2] >> ((k & 1) * 4)) & 15) / 15.0f;
+            else if (bc3) {
+                float a0 = b[0] / 255.0f, a1 = b[1] / 255.0f, pal[8] = {a0, a1};
+                if (b[0] > b[1]) for (int k = 1; k < 7; k++) pal[k + 1] = ((7 - k) * a0 + k * a1) / 7.0f;
+                else { for (int k = 1; k < 5; k++) pal[k + 1] = ((5 - k) * a0 + k * a1) / 5.0f; pal[6] = 0; pal[7] = 1; }
+                uint64_t bits = 0; for (int k = 0; k < 6; k++) bits |= (uint64_t)b[2 + k] << (8 * k);
+                for (int k = 0; k < 16; k++) alpha[k] = pal[(bits >> (3 * k)) & 7];
+            } else for (int k = 0; k < 16; k++) alpha[k] = 1;
+            const uint8_t* c = bc1 ? b : b + 8;
+            uint16_t e0 = (uint16_t)(c[0] | c[1] << 8), e1 = (uint16_t)(c[2] | c[3] << 8);
+            float col[4][3]; c565(e0, col[0]); c565(e1, col[1]);
+            bool four = !bc1 || e0 > e1;
+            for (int ch = 0; ch < 3; ch++) {
+                col[2][ch] = four ? (2 * col[0][ch] + col[1][ch]) / 3 : (col[0][ch] + col[1][ch]) / 2;
+                col[3][ch] = four ? (col[0][ch] + 2 * col[1][ch]) / 3 : 0;
+            }
+            uint32_t idx = c[4] | c[5] << 8 | c[6] << 16 | (uint32_t)c[7] << 24;
+            for (int k = 0; k < 16; k++) {
+                int ci = (idx >> (2 * k)) & 3;
+                float a = alpha[k]; if (bc1 && !four && ci == 3) a = 0;
+                add(col[ci][0], col[ci][1], col[ci][2], a);
+            }
+        }
+    } else if (t.fmt == 28 || t.fmt == 29 || t.fmt == 87 || t.fmt == 91) {
+        bool bgr = t.fmt == 87 || t.fmt == 91;
+        for (uint32_t y = 0; y < s.h; y++) for (uint32_t x = 0; x < s.w; x++) {
+            const uint8_t* q = p + (size_t)y * s.rowBytes + x * 4;
+            if ((size_t)(q - p) + 4 > s.size) break;
+            add((bgr ? q[2] : q[0]) / 255.0f, q[1] / 255.0f, (bgr ? q[0] : q[2]) / 255.0f, q[3] / 255.0f);
+        }
+    } else return false;
+    if (aw <= 0) { out[0] = out[1] = out[2] = 0; return true; }
+    for (int ch = 0; ch < 3; ch++) out[ch] = (float)(acc[ch] / aw);
+    return true;
+}
+
+// ------------------------------------------------------------------ draw -> Remix input
+struct DrawMeta {
+    const Shader* vs = nullptr; bool skinned = false, vertexColor = false;
+    int mode = 0, alphaRef = 0;   // mode bit0 alpha blend, bit1 emissive sky, bit2 additive effect (AlphaEmissive)
+    uint32_t tex = 0; float xf[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    float scl[3] = {1, 1, 1};   // column scales taken out of xf (static draws): world = xf . (scl * P)
+};
+static void GetMeta(const Scene& sc, const Draw& d, DrawMeta& m, bool effect = false) {
+    m.vs = sc.VS(d); m.skinned = m.vs->bones >= 0; m.tex = d.r.srv[0];
+    m.mode = d.r.blendEnable ? 1 : 0;
+    if (effect) {
+        m.skinned = false; m.tex = d.r.srv[1]; m.mode = 4;   // t1 (t0: depth for soft particles) ...
+        const Shader* ps = sc.PS(d);                         // ... but the comet ribbon shaders sample t0
+        if (ps && (ps->hash == 0x5041113418efdc4aULL || ps->hash == 0xdc8d087b034b49f9ULL)) m.tex = d.r.srv[0];
+        if (m.vs->world >= 0 && m.vs->world + 48 <= (int)d.vsCb.size()) memcpy(m.xf, d.vsCb.data() + m.vs->world, 48);
+        auto lit = sc.layouts.find(d.r.layoutId);
+        if (lit != sc.layouts.end()) for (auto& e : lit->second) if (_stricmp(e.sem, "COLOR") == 0 && e.semIdx == 0) m.vertexColor = true;
+        return;
+    }
+    if (g_water && IsWaterPs(sc.PS(d))) {   // water: translucent material keyed by its first normal map; no vertex colour, no blend
+        int s = BindSlot(sc.PS(d), "NormalMapSampler"); m.mode = 0x800000; m.tex = s >= 0 && s < 8 ? d.r.srv[s] : 0;
+        if (!m.skinned && m.vs->world >= 0 && m.vs->world + 48 <= (int)d.vsCb.size()) memcpy(m.xf, d.vsCb.data() + m.vs->world, 48);
+        return;
+    }
+    if (const Shader* ps = sc.PS(d)) {
+        if (ps->alphaThr >= 0 && ps->alphaThr + 4 <= (int)d.psCb.size()) {
+            float thr; memcpy(&thr, d.psCb.data() + ps->alphaThr, 4);
+            if (thr > 0) m.alphaRef = std::min(255, std::max(1, (int)(thr * 255.0f + 0.5f)));
+        }
+    }
+    if (!m.skinned && m.vs->world >= 0 && m.vs->world + 48 <= (int)d.vsCb.size()) memcpy(m.xf, d.vsCb.data() + m.vs->world, 48);   // rows 0..2 of World (out = M v)
+    if (!m.skinned && g_vertexColor) {
+        auto lit = sc.layouts.find(d.r.layoutId);
+        if (lit != sc.layouts.end()) for (auto& e : lit->second) if (_stricmp(e.sem, "COLOR") == 0 && e.semIdx == 0) m.vertexColor = true;
+    }
+}
+// Vertices and indices of one draw (skinned: CPU-skinned + cloth, world space; static: object space). nullptr = ok.
+static const char* BuildVerts(const Scene& sc, const Draw& d, const DrawMeta& m, std::vector<remixapi_HardcodedVertex>& verts, std::vector<uint32_t>& idx) {
+    const Shader* vs = m.vs;
+    if (d.r.count < 3) return "empty draw";   // the game issues DrawIndexed(0) for idle effects; an empty mesh crashes Remix
+    bool missing = false;
+    Attr pos = FindAttr(sc, d, "POSITION", 0, &missing), nrm = FindAttr(sc, d, "NORMAL", 0, &missing), uv = FindAttr(sc, d, "TEXCOORD", 0, &missing);
+    if (m.mode & 0x800000) { bool miss2 = false; Attr uv2 = FindAttr(sc, d, "TEXCOORD", 2, &miss2); if (uv2.ok && !miss2) uv = uv2; }   // water: the ripple normal map's UV set
+    const Buf* ib = sc.FindBuf(d.r.ib, d.r.ibVer);
+    if (!ib || missing) return "missing buffer";
+    if (!pos.ok) return "no position";
+    uint32_t isz = d.r.ibFmt == 57 ? 2 : 4;
+    size_t ioff = d.r.ibOff + (size_t)d.r.start * isz;
+    if (ioff + (size_t)d.r.count * isz > ib->data.size()) return "index range";
+    idx.resize(d.r.count); std::vector<uint32_t> src;
+    std::unordered_map<uint32_t, uint32_t> remap;
+    for (uint32_t i = 0; i < d.r.count; i++) {
+        uint32_t v = isz == 2 ? (uint32_t)*(const uint16_t*)(ib->data.data() + ioff + i * 2) : *(const uint32_t*)(ib->data.data() + ioff + i * 4);
+        v += d.r.base;
+        auto it = remap.find(v);
+        if (it == remap.end()) { it = remap.emplace(v, (uint32_t)src.size()).first; src.push_back(v); }
+        idx[i] = it->second;
+    }
+    Attr bi, bw;
+    Attr cloth = m.skinned ? FindAttr(sc, d, "COLOR", 1, &missing) : Attr();
+    Attr vcol = m.vertexColor ? FindAttr(sc, d, "COLOR", 0, &missing) : Attr();   // environment: baked lighting/tint, PS2 scale (0.5 = 1.0)
+    if (m.skinned) { bi = FindAttr(sc, d, "BLENDINDICES", 0, &missing); bw = FindAttr(sc, d, "BLENDWEIGHTS", 0, &missing); if (!bw.ok) bw = FindAttr(sc, d, "BLENDWEIGHT", 0, &missing); }
+    if (missing) return "missing buffer";
+    if (m.skinned && (!bi.ok || !bw.ok)) return "no skin weights";
+    int nb = m.skinned ? vs->bonesSize / 64 : 0;
+    if (m.skinned && (nb <= 0 || vs->bones + nb * 64 > (int)d.vsCb.size())) return "bones out of cb";
+    bool doCloth = cloth.ok && vs->cloth >= 0 && vs->cloth + 64 <= (int)d.vsCb.size();
+    g_fxHdr.clear();
+    verts.resize(src.size());
+    for (size_t k = 0; k < src.size(); k++) {
+        float p[4], n[4] = {0, 1, 0, 0}, t[4] = {0, 0, 0, 0};
+        if (!Fetch(pos, src[k], p)) return "vertex range";
+        if (nrm.ok) Fetch(nrm, src[k], n);
+        if (uv.ok) Fetch(uv, src[k], t);
+        float P[3] = {p[0], p[1], p[2]}, N[3] = {n[0], n[1], n[2]};
+        if (m.skinned) {
+            float I[4], W[4]; Fetch(bi, src[k], I); Fetch(bw, src[k], W);
+            float sp[3] = {0, 0, 0}, sn[3] = {0, 0, 0};
+            for (int j = 0; j < 4; j++) {
+                if (W[j] == 0) continue;
+                int b = std::min(std::max((int)I[j], 0), nb - 1);
+                const float* B = (const float*)(d.vsCb.data() + vs->bones + b * 64);
+                for (int r = 0; r < 3; r++) {
+                    sp[r] += W[j] * (B[r * 4 + 0] * p[0] + B[r * 4 + 1] * p[1] + B[r * 4 + 2] * p[2] + B[r * 4 + 3]);
+                    sn[r] += W[j] * (B[r * 4 + 0] * n[0] + B[r * 4 + 1] * n[1] + B[r * 4 + 2] * n[2]);
+                }
+            }
+            memcpy(P, sp, 12); memcpy(N, sn, 12);
+            if (doCloth) {   // cloth: P += t * (ClothWorld * C - P), t = min(|C|^2 * 1e4, 1)
+                float C[4]; Fetch(cloth, src[k], C);
+                float tc = std::min((C[0] * C[0] + C[1] * C[1] + C[2] * C[2]) * 10000.0f, 1.0f);
+                if (tc > 0) {
+                    const float* M = (const float*)(d.vsCb.data() + vs->cloth);
+                    for (int r = 0; r < 3; r++) { float sim = M[r * 4] * C[0] + M[r * 4 + 1] * C[1] + M[r * 4 + 2] * C[2] + M[r * 4 + 3]; P[r] += tc * (sim - P[r]); }
+                }
+            }
+        }
+        float nl = sqrtf(N[0] * N[0] + N[1] * N[1] + N[2] * N[2]); if (nl > 1e-8f) { N[0] /= nl; N[1] /= nl; N[2] /= nl; } else { N[0] = 0; N[1] = 1; N[2] = 0; }
+        remixapi_HardcodedVertex& v = verts[k];
+        memset(&v, 0, sizeof(v));
+        memcpy(v.position, P, 12); memcpy(v.normal, N, 12); v.texcoord[0] = t[0]; v.texcoord[1] = t[1]; v.color = 0xFFFFFFFF;
+        if (m.skinned && !m.vertexColor && fabsf(g_chrAlbedo - 1.0f) > 1e-3f) {   // character albedo scale rides in the vertex colour (TFactor is ignored)
+            uint32_t g = (uint32_t)std::min(255.0f, std::max(0.0f, g_chrAlbedo * 255.0f + 0.5f)); v.color = 0xFF000000u | g << 16 | g << 8 | g;
+        }
+        if (vcol.ok) {
+            float c[4]; Fetch(vcol, src[k], c);
+            if (k == 0) g_fxHdr.assign(verts.size() * 4, 0.0f);
+            if (k * 4 + 3 < g_fxHdr.size()) memcpy(&g_fxHdr[k * 4], c, 16);   // raw, for the effect and sky bakes
+            if (g_vcMode == 3 && !m.skinned && !(m.mode & 0x800005)) {   // opaque environment (not effects / overlay): residual of the baked lighting
+                float wn[3]; for (int r = 0; r < 3; r++) wn[r] = m.xf[r * 4] * N[0] + m.xf[r * 4 + 1] * N[1] + m.xf[r * 4 + 2] * N[2];
+                float wl = sqrtf(wn[0] * wn[0] + wn[1] * wn[1] + wn[2] * wn[2]); if (wl > 1e-8f) for (float& x : wn) x /= wl;
+                float ll = sqrtf(g_vcFitL[0] * g_vcFitL[0] + g_vcFitL[1] * g_vcFitL[1] + g_vcFitL[2] * g_vcFitL[2]);
+                float d = std::max(0.0f, (wn[0] * g_vcFitL[0] + wn[1] * g_vcFitL[1] + wn[2] * g_vcFitL[2]) / ll);
+                float f[3]; for (int r = 0; r < 3; r++) f[r] = (g_vcFitA[r] + g_vcFitK[r] * d) * g_lightScale;
+                if (g_vcLights && !g_resLights.empty()) {   // + sphere lights: radiance x (r/dist)^2 x max(0, n.l) = what a white surface shows
+                    float wp[3];
+                    for (int r = 0; r < 3; r++) wp[r] = m.xf[r * 4] * P[0] * m.scl[0] + m.xf[r * 4 + 1] * P[1] * m.scl[1] + m.xf[r * 4 + 2] * P[2] * m.scl[2] + m.xf[r * 4 + 3];
+                    for (const ResLight& L : g_resLights) {
+                        float dv[3] = {L.p[0] - wp[0], L.p[1] - wp[1], L.p[2] - wp[2]};
+                        float d2 = std::max(L.r * L.r, dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]), dl = sqrtf(d2);
+                        float nl = std::max(0.0f, (wn[0] * dv[0] + wn[1] * dv[1] + wn[2] * dv[2]) / dl);
+                        for (int r = 0; r < 3; r++) f[r] += g_vcLightUnits * L.rgb[r] * L.r * L.r / d2 * nl;
+                    }
+                }
+                if (g_vcFitLum) f[0] = f[1] = f[2] = 0.2126f * f[0] + 0.7152f * f[1] + 0.0722f * f[2];
+                for (int r = 0; r < 3; r++) c[r] = std::min(1.0f, 2.0f * c[r] / std::max(0.05f, f[r]));
+                if (g_vcGamma != 1.0f) for (int r = 0; r < 3; r++) c[r] = powf(c[r], g_vcGamma);
+                if (g_vcConst >= 0) c[0] = c[1] = c[2] = g_vcConst;
+                if (g_vcAlpha2x) c[3] = std::min(1.0f, c[3] * 2.0f);   // --vc-alpha2x (experiment): alpha in PS2 scale too
+            }
+            auto b8 = [](float x) { return (uint32_t)std::min(255.0f, std::max(0.0f, x * 255.0f + 0.5f)); };
+            v.color = (b8(c[3]) << 24) | (b8(c[0]) << 16) | (b8(c[1]) << 8) | b8(c[2]);
+        }
+    }
+    if (m.mode & 0x800000) {   // water sheet: plain white, winding per g_waterFlip
+        for (auto& v : verts) v.color = 0xFFFFFFFF;
+        if (g_waterScroll && d.vsCb.size() >= 69 * 16) {
+            const float* c = reinterpret_cast<const float*>(d.vsCb.data()); float t = c[28 * 4 + 3], su = c[68 * 4] * t, sv = c[68 * 4 + 1] * t;
+            if (std::isfinite(su) && std::isfinite(sv)) { su -= floorf(su); sv -= floorf(sv); for (auto& v : verts) { v.texcoord[0] += su; v.texcoord[1] += sv; } }
+        }
+        if (g_waterFlip) for (size_t t = 0; t + 2 < idx.size(); t += 3) std::swap(idx[t + 1], idx[t + 2]);
+    }
+    return nullptr;
+}
+static float WorldExtent(const std::vector<remixapi_HardcodedVertex>& verts, const float* xf, float* dmin = nullptr, float* dmax = nullptr) {
+    float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+    for (auto& v : verts)
+        for (int r = 0; r < 3; r++) {
+            float w = xf[r * 4] * v.position[0] + xf[r * 4 + 1] * v.position[1] + xf[r * 4 + 2] * v.position[2] + xf[r * 4 + 3];
+            lo[r] = std::min(lo[r], w); hi[r] = std::max(hi[r], w);
+        }
+    if (dmin) memcpy(dmin, lo, 12);
+    if (dmax) memcpy(dmax, hi, 12);
+    return std::max(hi[0] - lo[0], std::max(hi[1] - lo[1], hi[2] - lo[2]));
+}
+// FFX environment World matrices scale by 10. Remix picks texture mips from object-space triangle size, so a scaled
+// instance gets mips ~3 levels too coarse (blurry rock, logs at their average colour). Bake each column's scale into
+// the vertices (and normals) and keep only rotation + translation in the instance transform.
+static void ColumnScales(const float* xf, float s[3]) {
+    for (int c = 0; c < 3; c++) { s[c] = sqrtf(xf[c] * xf[c] + xf[4 + c] * xf[4 + c] + xf[8 + c] * xf[8 + c]); if (s[c] < 1e-8f) s[c] = 1; }
+}
+static void BakeScale(std::vector<remixapi_HardcodedVertex>& verts, const float s[3]) {
+    for (auto& v : verts) {
+        float n[3];
+        for (int c = 0; c < 3; c++) { v.position[c] *= s[c]; n[c] = v.normal[c] / s[c]; }
+        float l = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]); if (l > 1e-12f) for (int c = 0; c < 3; c++) v.normal[c] = n[c] / l;
+    }
+}
+static void UnscaleXf(float* xf, const float s[3]) { for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) xf[r * 4 + c] /= s[c]; }
+
+// Camera from a main-pass draw's scene struct (View: out = V p; rows = right, up, back).
+// ---- distance fog (NOTES 33). The game fogs per pixel in its material shaders from the scene constants:
+//   f = min(FogLimit, saturate((viewZ - FogNear) / (FogFar - FogNear)) ^ FogCurve);  colour = lerp(colour, FogColor, f * fgEff)
+// Remix has a distance fog in its composite pass, but takes its settings only from the Direct3D 9 fog state of a ray traced
+// D3D9 draw (not from the API). So the host makes one tiny D3D9 draw per frame, with the camera's own view and projection
+// (Remix ignores a second camera update in a frame) and the fog state. Remix's fog has no upper limit: it is matched to
+// the game's at the distance where the game's fog reaches FogLimit, and stopped (rtx.maxFogDistance) before the sky shell.
+static int g_fog = 2;                 // --fog 0|1|2: off, linear, exponential
+static float g_fogStrength = 1.0f;    // --fog-strength k: fog amount at the limit distance = k x FogLimit
+static float g_fogGain = 1.0f;        // --fog-gain k: fog colour brightness
+static bool g_skyFog = false;        // --sky-fog: horizon fog in the baked dome sky (see BakeSkyDome); off by default with fog look 1
+static float g_skyFogReach = 2.0f;   // --sky-fog-reach r: the scene's edge, r x FogFar
+static float g_skyFogHeight = 0.25f; // --sky-fog-height h: fog layer thickness above the camera, h x the reach
+static int g_fogLook = 1;            // --fog-look 1|2. 1 (default, user rollback 11 Dec 2026 21:06): fog colour darkened before the curve by 0.5 + 0.5 limit,
+                                     // scaled by the emissive-shell gain; 2: the fog colour as is, scaled by the baked sky's gain (brighter: with --fog-match 0.8 the
+                                     // ruins' tower became a grey cut-out; meant to go with --sky-fog)
+static float g_fogMatch = 0.5f;      // --fog-match t: the distance (limit distance + t x (FogFar - it)) where Remix's fog equals the game's limit (0.8 washed the ruins' tower out to a grey cut-out, user 11 Dec 2026; 1.6 keeps its shading)
+static float g_fogMaxDist = 0.99f;    // --fog-max k: no fog beyond k x the distance of the nearest sky vertex (the sky shell is fogged by the host, not by Remix)
+struct FogInfo { bool have = false; float color[3] = {0, 0, 0}, nearZ = 0, farZ = 0, curve = 1, limit = 0; };
+static bool FogFrom(const Scene& sc, const Draw& d, FogInfo& f) {
+    const Shader* vs = sc.VS(d); f.have = false;
+    if (!vs || vs->scene < 0 || vs->scene + 103 * 4 > (int)d.vsCb.size()) return false;
+    const float* s = (const float*)(d.vsCb.data() + vs->scene);
+    for (int i = 96; i < 103; i++) if (!std::isfinite(s[i])) return false;
+    f.color[0] = s[96]; f.color[1] = s[97]; f.color[2] = s[98]; f.nearZ = s[99]; f.farZ = s[100]; f.curve = s[101]; f.limit = s[102];
+    f.have = f.farZ > f.nearZ + 1.0f && f.nearZ >= 0 && f.limit > 0.004f && f.curve > 0.05f;
+    return f.have;
+}
+
+static bool CameraFrom(const Scene& sc, const Draw& d, remixapi_CameraInfoParameterizedEXT& pc) {
+    const Shader* vs = sc.VS(d);
+    if (!vs || vs->scene < 0 || vs->scene + 85 * 4 + 8 > (int)d.vsCb.size()) return false;
+    const float* s = (const float*)(d.vsCb.data() + vs->scene);
+    const float* V = s + 4; const float* P = s + 20; const float* VI = s + 68; const float* nf = s + 84;
+    if (P[5] == 0 || P[0] == 0) return false;
+    pc.sType = REMIXAPI_STRUCT_TYPE_CAMERA_INFO_PARAMETERIZED_EXT;
+    pc.position = {VI[3], VI[7], VI[11]};
+    pc.right = {V[0], V[1], V[2]}; pc.up = {V[4], V[5], V[6]}; pc.forward = {-V[8], -V[9], -V[10]};
+    pc.fovYInDegrees = 2.0f * atanf(1.0f / P[5]) * 57.29578f; pc.aspect = P[5] / P[0];
+    pc.nearPlane = nf[0] > 0 ? nf[0] : 0.1f; pc.farPlane = nf[1] > pc.nearPlane ? std::min(nf[1], 10000.0f) : 10000.0f;
+    return true;
+}
+
+// ------------------------------------------------------------------ renderer
+struct Renderer {
+    remixapi_Interface& rx; Scene& sc; std::wstring runDir;
+    Renderer(remixapi_Interface& r, Scene& s, const std::wstring& dir) : rx(r), sc(s), runDir(dir) { CreateDirectoryW((runDir + L"\\tex").c_str(), nullptr); }
+
+    struct TexFile { std::wstring path; uint64_t hash = 0; };
+    std::map<uint64_t, TexFile> ddsOf;                                   // texture id -> dds file
+    std::map<std::pair<uint32_t, int>, remixapi_MaterialHandle> mats;    // (tex id, mode | alphaRef << 8)
+    struct Inst { remixapi_MeshHandle mesh; remixapi_Transform xf; uint32_t category; bool vertexColor, blend, effect, ui, skinned, fxBaked; int uiKind; };
+    struct Cached { remixapi_MeshHandle mesh = nullptr; bool sky = false, fxBaked = false; std::vector<float> skyPts; remixapi_LightHandle dome = nullptr; };   // skyPts: world positions (fog stop)
+    float skyNear = 1e30f;   // this frame: distance from the camera to the nearest sky vertex
+    bool fxLastBaked = false;          // MakeFxMesh: the mesh it returned is baked (hue in the vertex colour)
+    std::unordered_map<uint64_t, Cached> cache;                          // static draws -> mesh
+    std::vector<Inst> insts;                                             // the frame being shown
+    std::vector<remixapi_MeshHandle> transient, retired;                 // this frame's skinned meshes / last frame's (destroy after Present)
+    FogInfo fog;   // the scene's distance fog, read with the camera
+    remixapi_CameraInfoParameterizedEXT cam{}; bool haveCam = false, uiOnly = false;   // uiOnly: no 3D pass (boot notice, logo)
+    bool placeholder = false;   // this frame's 3D camera was the game's placeholder (identity view) or there was none: black
+    // Remix does not ray trace with an identity-view camera (D3D9 heritage: that is how 2D/UI passes look). Instances drawn
+    // in such frames before the first ray traced frame pile up and were used after their (transient) meshes were destroyed:
+    // heap corruption 0xC0000374 at the first real frame (live, frame 716, credits drawn over the placeholder camera).
+    // Black / overlay-only frames therefore get this camera instead: same orientation, far below the scene.
+    void OverlayCamera() {
+        cam = {}; cam.sType = REMIXAPI_STRUCT_TYPE_CAMERA_INFO_PARAMETERIZED_EXT;
+        cam.position = {0, -5000, 0}; cam.forward = {0, 0, -1}; cam.up = {0, 1, 0}; cam.right = {1, 0, 0};
+        cam.fovYInDegrees = 40; cam.aspect = sc.bbh ? (float)sc.bbw / sc.bbh : 16.0f / 9.0f; cam.nearPlane = 1; cam.farPlane = 10000;
+        haveCam = true;
+    }
+    // The intro renders its first seconds (credits on black, game frames ~470-700) through a placeholder camera: identity
+    // view at the origin, inside the terrain, where the game's back-face culling leaves only black. Shown black.
+    bool PlaceholderCamera() const {
+        auto z = [](float a) { return fabsf(a) < 1e-4f; };
+        return haveCam && z(cam.position.x) && z(cam.position.y) && z(cam.position.z) && z(cam.forward.x) && z(cam.forward.y) && z(cam.forward.z + 1)
+            && z(cam.up.x) && z(cam.up.y - 1) && z(cam.up.z);
+    }
+    uint64_t transientHash = 0x5500000000000000ULL;
+    int stretchLogs = 0; std::set<uint32_t> fxLogged;
+    std::map<uint32_t, DecTex> decs;   // texId -> decoded small mip (effect bake)
+    std::map<uint32_t, DecTex> decAw;  // texId -> its alpha-weighted 8 x 8 box filter (colour of the bake when tex.a stays per pixel)
+    const DecTex* DecAwFor(uint32_t texId) {
+        auto it = decAw.find(texId); if (it != decAw.end()) return it->second.w ? &it->second : nullptr;
+        const DecTex* d = DecFor(texId); DecTex& o = decAw[texId];
+        if (d) o = AlphaWeighted(*d, 8);
+        return o.w ? &o : nullptr;
+    }
+    // phyrechrlitshader variants (same constants: Light0..2 at cb415..420, ambient cb26/30/31): campfire 58d98ca3, Yuna's
+    // close-up 71e7c5c2 / 371bfa6a / 0be5180e / 8e73dd86
+    static bool IsChrLit(uint64_t h) {
+        return h == 0x58d98ca38ce44ecdULL || h == 0x71e7c5c23b787397ULL || h == 0x371bfa6afaac267eULL || h == 0x0be5180ec39fc11eULL || h == 0x8e73dd86edcf919cULL;
+    }
+    bool fxBakeNext = false;           // set by BuildFrame for the effect draw MakeFxMesh builds next
+    bool fxBakeNearLimit = false;      // ... and it bakes only if far (more triangles than --fx-bake-tris)
+    bool fxBakeSheet = false;          // ... and it is a vfxdefault sheet (--fx-bake-sheet-texels)
+    double bakeMs = 0; size_t bakeVerts = 0;   // this frame's effect bake: time, grid vertices
+    float fxBakeBgNext = -1;           // its background (display value) for the bake; < 0: g_fxBakeBg
+    float fxXfNext[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};   // the next effect mesh's world transform (view-plane stack sum)
+    void FxBackground(const std::vector<remixapi_HardcodedVertex>& verts, const float* xf) {   // near the camera: dark scenery
+        memcpy(fxXfNext, xf, sizeof(fxXfNext));
+        fxBakeBgNext = -1; if (!haveCam || verts.empty() || g_fxBakeBg < 0) return;
+        double c[3] = {0, 0, 0}; for (const auto& v : verts) for (int k = 0; k < 3; k++) c[k] += v.position[k];
+        float o[3] = {(float)(c[0] / verts.size()), (float)(c[1] / verts.size()), (float)(c[2] / verts.size())}, w[3];
+        for (int r = 0; r < 3; r++) w[r] = xf[r * 4] * o[0] + xf[r * 4 + 1] * o[1] + xf[r * 4 + 2] * o[2] + xf[r * 4 + 3];
+        float dx = w[0] - cam.position.x, dy = w[1] - cam.position.y, dz = w[2] - cam.position.z;
+        if (dx * dx + dy * dy + dz * dz < g_fxBakeFar * g_fxBakeFar) fxBakeBgNext = g_fxBakeBgNear;
+    }
+    uint64_t PsHash(const Draw& d) const { auto it = sc.shaders.find(d.r.psId); return it != sc.shaders.end() ? it->second.hash : d.r.psHash; }
+    bool haveChr = false; float chrSet[21] = {};   // this frame's character lights (phyrechrlit PS cb415..420: dir, colour x 3; cb26+30+31 ambient)
+    std::map<uint64_t, remixapi_MaterialHandle> skyMats;   // baked sky texture hash -> emissive material
+    // The blended horizon/cloud layer over the dome (same sky PS, SRC_ALPHA / INV_SRC_ALPHA, the sky texture at another u
+    // offset): shaded colour and alpha in a lat-long map of directions from O, composited into the dome bake along the same
+    // directions (skylayer.py, frame 1000: sky |error| 0.139 -> 0.080). Drawn on its own it showed as a hard emissive slab.
+    // Sky shaders the bake knows: 1 = phyreuvanimationshader f4ee4b33 (intro dome), 2 = the default lit shader a879989d
+    // (Submerged Ruins: dome + two blended haze sheets, vertex colours 0.04..0.22, fogged at FogLimit; NOTES 33).
+    static int SkyKind(uint64_t ps) { return ps == 0xf4ee4b33991208dbULL ? 1 : ps == 0xa879989d5d3dfc5fULL ? 2 : 0; }
+    void SkyShade(int kind, const float* cb, const float tx[4], const float c[4], float out[4]) const {
+        const float *c53 = cb + 53 * 4, *c63 = cb + 63 * 4, *c65 = cb + 65 * 4, *c66 = cb + 66 * 4;
+        for (int k = 0; k < 3; k++) {
+            if (kind == 1) {
+                float xv = std::min(std::max(tx[k] * c63[k] * c[k] * (c65[k] + 1.0f) * c53[k], 0.0f), 1.0f);
+                float yv = std::min(0.3f * xv + powf(xv, 0.588235f), 1.0f);
+                out[k] = 0.5f - 0.5f * cosf(3.14159f * yv);
+            } else {
+                float x = tx[k] * c63[k] * c[k];
+                if (fog.have) x += c66[k] * (fog.color[k] - x) * fog.limit;   // the sky is beyond the distance where the fog reaches its limit
+                x *= c53[k];
+                out[k] = std::min(1.0f, std::max(0.0f, std::min(x, 0.4f) * 2.1f + std::min(std::max(x, 0.4f), 0.58f) * 1.08f - 0.47f));
+            }
+        }
+        out[3] = std::min(std::max(tx[3] * c63[3] * c[3] * c53[3], 0.0f), 1.0f);
+    }
+    std::vector<const Draw*> skyLayers; uint64_t skyLayerKey = 0;
+    std::unordered_map<uint64_t, bool> skyLayerIs;   // kind 2: static key of a blended lit draw -> it is sky sized
+    std::unordered_map<uint64_t, bool> skyBase;            // kind 2: static keys of opaque lit draws that turned out to be sky domes
+    uint64_t SkyKey2(uint64_t key) const {           // a kind 2 dome bake carries the layers and the fog
+        int32_t q[4] = {(int32_t)lroundf(fog.color[0] * 32), (int32_t)lroundf(fog.color[1] * 32), (int32_t)lroundf(fog.color[2] * 32), fog.have ? (int32_t)lroundf(fog.limit * 32) : -1};
+        return Fnv(q, sizeof(q), Fnv(&skyLayerKey, 8, key));
+    }
+    struct LayerMap { uint32_t w = 0, h = 0; std::vector<float> px; };
+    static void DirToMap(const float w[3], uint32_t mw, uint32_t mh, float& x, float& y) {
+        float l = std::max(1e-6f, sqrtf(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]));
+        x = (atan2f(w[2], w[0]) / 6.2831853f + 0.5f) * mw; y = (0.5f - asinf(std::min(1.0f, std::max(-1.0f, w[1] / l))) / 3.14159265f) * mh;
+    }
+    bool BuildLayerMap(const float O[3], LayerMap& L) {
+        if (skyLayers.empty()) return false;
+        L.w = 2048; L.h = 1024; L.px.assign((size_t)L.w * L.h * 4, 0.0f);
+        bool any = false;
+        for (const Draw* ld : skyLayers) {
+            LayerMap one; if (!BuildOneLayer(*ld, O, one)) continue;
+            any = true;
+            for (size_t o = 0; o < one.px.size(); o += 4) {   // this layer over the ones before it
+                float a = one.px[o + 3]; if (a <= 0) continue;
+                float A0 = L.px[o + 3], A = a + A0 * (1 - a);
+                for (int k = 0; k < 3; k++) L.px[o + k] = (one.px[o + k] * a + L.px[o + k] * A0 * (1 - a)) / std::max(A, 1e-6f);
+                L.px[o + 3] = A;
+            }
+        }
+        return any;
+    }
+    bool BuildOneLayer(const Draw& d, const float O[3], LayerMap& L) {
+        const int kind = SkyKind(PsHash(d)); if (!kind || d.psCb.size() < 67 * 16) return false;
+        DrawMeta m; GetMeta(sc, d, m);
+        std::vector<remixapi_HardcodedVertex> lv; std::vector<uint32_t> li;
+        std::vector<float> keep = g_fxHdr;
+        const char* err = BuildVerts(sc, d, m, lv, li);
+        std::vector<float> lc; lc.swap(g_fxHdr); g_fxHdr.swap(keep);
+        if (err || lc.size() != lv.size() * 4 || li.size() < 3) return false;
+        auto tit = sc.texs.find(m.tex); if (tit == sc.texs.end()) return false;
+        DecTex dt; if (!DecodeMip(tit->second, g_skyBakeW, dt)) return false;
+        const float* cb = reinterpret_cast<const float*>(d.psCb.data());
+        L.w = 2048; L.h = 1024; L.px.assign((size_t)L.w * L.h * 4, 0.0f);
+        std::vector<float> ax(lv.size()), ay(lv.size());
+        for (size_t i = 0; i < lv.size(); i++) {
+            const float* p = lv[i].position; float w[3];
+            for (int r = 0; r < 3; r++) w[r] = m.xf[r * 4] * p[0] + m.xf[r * 4 + 1] * p[1] + m.xf[r * 4 + 2] * p[2] + m.xf[r * 4 + 3] - O[r];
+            DirToMap(w, L.w, L.h, ax[i], ay[i]);
+        }
+        for (size_t t = 0; t + 2 < li.size(); t += 3) {
+            float X[3], Y[3]; uint32_t I[3] = {li[t], li[t + 1], li[t + 2]};
+            for (int e = 0; e < 3; e++) { X[e] = ax[I[e]]; Y[e] = ay[I[e]]; }
+            if (std::max(X[0], std::max(X[1], X[2])) - std::min(X[0], std::min(X[1], X[2])) > L.w * 0.5f)   // across the seam
+                for (int e = 0; e < 3; e++) if (X[e] < L.w * 0.5f) X[e] += L.w;
+            float area = (X[1] - X[0]) * (Y[2] - Y[0]) - (X[2] - X[0]) * (Y[1] - Y[0]); if (fabsf(area) < 1e-9f) continue;
+            int x0 = (int)floorf(std::min(X[0], std::min(X[1], X[2]))), x1 = (int)ceilf(std::max(X[0], std::max(X[1], X[2])));
+            int y0 = std::max(0, (int)floorf(std::min(Y[0], std::min(Y[1], Y[2])))), y1 = std::min((int)L.h - 1, (int)ceilf(std::max(Y[0], std::max(Y[1], Y[2]))));
+            for (int y = y0; y <= y1; y++) for (int x = x0; x <= x1; x++) {
+                float px = x + 0.5f, py = y + 0.5f;
+                float b0 = ((X[1] - px) * (Y[2] - py) - (X[2] - px) * (Y[1] - py)) / area, b1 = ((X[2] - px) * (Y[0] - py) - (X[0] - px) * (Y[2] - py)) / area, b2 = 1 - b0 - b1;
+                if (b0 < -1e-4f || b1 < -1e-4f || b2 < -1e-4f) continue;
+                float u = b0 * lv[I[0]].texcoord[0] + b1 * lv[I[1]].texcoord[0] + b2 * lv[I[2]].texcoord[0];
+                float v = b0 * lv[I[0]].texcoord[1] + b1 * lv[I[1]].texcoord[1] + b2 * lv[I[2]].texcoord[1];
+                float c[4], tx[4]; for (int k = 0; k < 4; k++) c[k] = b0 * lc[I[0] * 4 + k] + b1 * lc[I[1] * 4 + k] + b2 * lc[I[2] * 4 + k];
+                SampleTex(dt, u, v, tx);
+                float* o = &L.px[((size_t)y * L.w + ((x % (int)L.w) + L.w) % L.w) * 4];
+                SkyShade(kind, cb, tx, c, o);
+            }
+        }
+        return true;
+    }
+    static void SampleMap(const LayerMap& L, float x, float y, float o[4]) {
+        x -= 0.5f; y = std::min(std::max(y - 0.5f, 0.0f), (float)L.h - 1.001f);
+        int xi = (int)floorf(x), yi = (int)floorf(y); float fx = x - xi, fy = y - yi;
+        for (int k = 0; k < 4; k++) o[k] = 0;
+        for (int j = 0; j < 4; j++) {
+            int xx = (((xi + (j & 1)) % (int)L.w) + L.w) % L.w, yy = std::min((int)L.h - 1, yi + (j >> 1));
+            float wt = ((j & 1) ? fx : 1 - fx) * ((j >> 1) ? fy : 1 - fy);
+            const float* q = &L.px[((size_t)yy * L.w + xx) * 4]; for (int k = 0; k < 4; k++) o[k] += wt * q[k];
+        }
+    }
+    // Kind 2 sky: the dome and its blended haze sheets shaded into one lat-long map of directions from the camera, shown
+    // as a Remix dome light in place of the dome mesh (primary rays that miss sample it). The sheets reach higher than the
+    // dome (black above it otherwise) and the dome's own UVs leave a seam. As a closed emissive sphere mesh it blocked the
+    // distant fill light and the scenery went dark (sph1); a dome light casts no shadow and takes no fog.
+    remixapi_LightHandle domeNow = nullptr; std::vector<remixapi_LightHandle> skyDomes; std::map<uint64_t, remixapi_LightHandle> skyDomeOf;
+    remixapi_LightHandle BakeSkyDome(const Draw& d) {
+        if (!haveCam || d.psCb.size() < 67 * 16) return nullptr;
+        const float O[3] = {cam.position.x, cam.position.y, cam.position.z};
+        LayerMap M; if (!BuildOneLayer(d, O, M)) return nullptr;
+        LayerMap lm; const bool layer = g_skyLayerBake && BuildLayerMap(O, lm);
+        const uint32_t W = M.w, H = M.h; std::vector<float> A((size_t)W * H);
+        for (size_t o = 0; o < (size_t)W * H; o++) {   // premultiplied: sheets over the dome
+            float ma = M.px[o * 4 + 3] > 0 ? 1.0f : 0.0f, la = layer ? lm.px[o * 4 + 3] : 0.0f;   // the dome is opaque where it is
+            for (int k = 0; k < 3; k++) M.px[o * 4 + k] = (layer ? lm.px[o * 4 + k] * la : 0.0f) + M.px[o * 4 + k] * ma * (1 - la);
+            A[o] = la + ma * (1 - la);
+        }
+        std::vector<float> rowc((size_t)H * 3, 0.0f); std::vector<uint8_t> rowok(H, 0);   // directions nothing covers: the row's own colour
+        for (uint32_t y = 0; y < H; y++) {
+            double acc[3] = {0, 0, 0}, wa = 0;
+            for (uint32_t x = 0; x < W; x++) { size_t o = (size_t)y * W + x; if (A[o] > 0.5f) { for (int k = 0; k < 3; k++) acc[k] += M.px[o * 4 + k] / A[o]; wa += 1; } }
+            if (wa > W * 0.02) { rowok[y] = 1; for (int k = 0; k < 3; k++) rowc[y * 3 + k] = (float)(acc[k] / wa); }
+        }
+        int first = -1, last = -1; for (uint32_t y = 0; y < H; y++) if (rowok[y]) { if (first < 0) first = (int)y; last = (int)y; }
+        if (first < 0) return nullptr;
+        for (int y = 0; y < (int)H; y++) if (!rowok[y]) {
+            int up = y; while (up >= 0 && !rowok[up]) up--; int dn = y; while (dn < (int)H && !rowok[dn]) dn++;
+            int src = up < 0 ? dn : dn >= (int)H ? up : (y - up <= dn - y ? up : dn);
+            for (int k = 0; k < 3; k++) rowc[y * 3 + k] = rowc[src * 3 + k];
+        }
+        Tex t; t.w = W; t.h = H; t.fmt = 87; std::vector<uint8_t> lvl((size_t)W * H * 4); double mean[3] = {0, 0, 0};
+        // Remix reads a dome light texture as linear (dome1: the display values showed 3 x too bright). Stored linear, scaled
+        // up to use the 8 bits (a dark sky would band), the scale taken back out of the light's radiance.
+        // Horizon fog. The game fogs the sky and the far scenery by the same capped amount (FogLimit). Remix's fog has no cap,
+        // so far scenery gets more (FogDraw) and came out as a pale cut-out against a sky that kept the game's amount (bank4).
+        // The sky takes what a surface at the scene's edge gets: the fog of a layer skyFogH thick, seen along the direction.
+        float sfDens = 0, sfLim = 0, sfR = 0, sfH = 0, sfT[3] = {0, 0, 0};
+        if (g_skyFog && g_fog == 2 && fog.have && fog.limit < 0.99f) {
+            const float tL = powf(std::min(1.0f, fog.limit), 1.0f / fog.curve), zL = fog.nearZ + tL * (fog.farZ - fog.nearZ);
+            const float a = std::min(0.97f, std::max(0.01f, fog.limit * g_fogStrength)), zM = zL + g_fogMatch * (fog.farZ - zL);
+            sfDens = -logf(1.0f - a) / zM; sfLim = fog.limit; sfR = g_skyFogReach * fog.farZ; sfH = g_skyFogHeight * sfR;
+            for (int k = 0; k < 3; k++) { float x = std::max(0.0f, fog.color[k]); sfT[k] = std::min(1.0f, std::max(0.0f, std::min(x, 0.4f) * 2.1f + std::min(std::max(x, 0.4f), 0.58f) * 1.08f - 0.47f)); }
+        }
+        float linMax = 1e-6f;
+        for (uint32_t y = 0; y < H; y++) {
+            float wFog = 0;
+            if (sfDens > 0) {
+                const float lat = (0.5f - (y + 0.5f) / H) * 3.14159265f, sinE = sinf(std::max(0.0f, lat));
+                const float fS = 1.0f - expf(-sfDens * std::min(sfR, sfH / std::max(sinE, 1e-4f)));
+                wFog = fS > sfLim ? (fS - sfLim) / (1.0f - sfLim) : 0.0f;   // the bake already holds the game's own amount
+            }
+            for (uint32_t x = 0; x < W; x++) {
+                size_t o = (size_t)y * W + x;
+                for (int k = 0; k < 3; k++) { float v = std::min(1.0f, std::max(0.0f, M.px[o * 4 + k] + rowc[y * 3 + k] * (1 - A[o]))); v += wFog * (sfT[k] - v); mean[k] += v; v = powf(v, 2.2f); M.px[o * 4 + k] = v; linMax = std::max(linMax, v); }
+            }
+        }
+        const float linScale = 0.98f / linMax;
+        for (size_t o = 0; o < (size_t)W * H; o++) { uint8_t* q = &lvl[o * 4]; for (int k = 0; k < 3; k++) q[2 - k] = (uint8_t)lroundf(M.px[o * 4 + k] * linScale * 255); q[3] = 255; }
+        uint32_t w = W, h = H;
+        while (true) {
+            t.subs.push_back(Sub{w, h, w * 4, h, w * h * 4}); t.data.insert(t.data.end(), lvl.begin(), lvl.end());
+            if (w == 1 && h == 1) break;
+            uint32_t nw = std::max(1u, w / 2), nh = std::max(1u, h / 2); std::vector<uint8_t> nl2((size_t)nw * nh * 4);
+            for (uint32_t y = 0; y < nh; y++) for (uint32_t x = 0; x < nw; x++) for (int k = 0; k < 4; k++) {
+                uint32_t xa = std::min(w - 1, x * 2), xb = std::min(w - 1, x * 2 + 1), ya = std::min(h - 1, y * 2), yb = std::min(h - 1, y * 2 + 1);
+                nl2[((size_t)y * nw + x) * 4 + k] = (uint8_t)((lvl[((size_t)ya * w + xa) * 4 + k] + lvl[((size_t)ya * w + xb) * 4 + k] + lvl[((size_t)yb * w + xa) * 4 + k] + lvl[((size_t)yb * w + xb) * 4 + k] + 2) / 4);
+            }
+            lvl.swap(nl2); w = nw; h = nh;
+        }
+        t.mips = (uint32_t)t.subs.size();
+        uint64_t hsh = Fnv(t.data.data(), t.data.size(), 0xd03eULL + W);
+        auto mit = skyDomeOf.find(hsh); if (mit != skyDomeOf.end()) return mit->second;
+        wchar_t name[64]; swprintf(name, 64, L"\\tex\\skydome-%016llx.dds", (unsigned long long)hsh);
+        static std::wstring keep[16]; static int nkeep = 0; std::wstring& path = keep[nkeep++ % 16]; path = runDir + name;
+        if (!WriteDds(path, t)) { Log("sky dome: writing %ls failed", name); return nullptr; }
+        // Remix: uv = (0.5 + atan2(x, y) / 2pi, acos(z) / pi) in dome space; the map: u = 0.5 + atan2(wz, wx) / 2pi, v = acos(wy) / pi.
+        // So dome x = world z, dome y = world x, dome z = world y; the transform is dome -> world.
+        remixapi_LightInfoDomeEXT dome{}; dome.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_DOME_EXT; dome.colorTexture = path.c_str();
+        const float dm[3][4] = {{0, 1, 0, 0}, {0, 0, 1, 0}, {1, 0, 0, 0}}; memcpy(dome.transform.matrix, dm, sizeof(dm));
+        remixapi_LightInfo li{}; li.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO; li.hash = hsh; li.pNext = &dome;
+        const float domeRad = g_skyBakeGain * g_skyDomeGain / linScale; li.radiance = {domeRad, domeRad, domeRad};
+        remixapi_LightHandle lh = nullptr;
+        if (rx.CreateLight(&li, &lh) != REMIXAPI_ERROR_CODE_SUCCESS || !lh) { Log("sky dome: CreateLight failed"); return nullptr; }
+        skyDomes.push_back(lh); skyDomeOf[hsh] = lh; const double n = (double)W * H;
+        Log("sky dome (lit shader sky, fog limit %.2f, %zu sheets%s): %ux%u %ls from %.0f %.0f %.0f, rows %d..%d covered, mean %.3f %.3f %.3f, radiance %.2f",
+            fog.have ? fog.limit : 0.0f, skyLayers.size(), layer ? "" : " not composited", W, H, name, O[0], O[1], O[2], first, last, mean[0] / n, mean[1] / n, mean[2] / n, domeRad);
+        return lh;
+    }
+    remixapi_MaterialHandle BakeSky(const Draw& d, std::vector<remixapi_HardcodedVertex>& verts, std::vector<uint32_t>& idx, uint32_t texId, const float* xf) {
+        const int kind = SkyKind(PsHash(d));
+        if (!g_skyBake || !kind || d.r.blendEnable || g_fxHdr.size() != verts.size() * 4 || idx.size() < 3) return nullptr;
+        if (d.psCb.size() < 67 * 16) return nullptr;
+        auto tit = sc.texs.find(texId); if (tit == sc.texs.end()) return nullptr;
+        DecTex dt; if (!DecodeMip(tit->second, g_skyBakeW, dt)) return nullptr;
+        float umin = 1e30f, umax = -1e30f;
+        for (uint32_t i : idx) { umin = std::min(umin, verts[i].texcoord[0]); umax = std::max(umax, verts[i].texcoord[0]); }
+        const float ur = umax - umin; if (!(ur > 1e-4f) || ur > 8.0f) return nullptr;
+        float vmin = 0, vr = 1;   // kind 1: v is 0..1 (as before); kind 2: whatever the dome uses
+        if (kind == 2) {
+            float vmax = -1e30f; vmin = 1e30f;
+            for (uint32_t i : idx) { vmin = std::min(vmin, verts[i].texcoord[1]); vmax = std::max(vmax, verts[i].texcoord[1]); }
+            vr = vmax - vmin; if (!(vr > 1e-4f) || vr > 8.0f) return nullptr;
+        }
+        const uint32_t W = std::min<uint32_t>(kind == 2 ? 4096 : 8192, ((uint32_t)ceilf(dt.w * ur) + 3) & ~3u), H = kind == 2 ? std::min<uint32_t>(2048, ((uint32_t)ceilf(dt.h * vr) + 3) & ~3u) : dt.h;
+        std::vector<float> vc((size_t)W * H * 3, 0.0f), wp((size_t)W * H * 3, 0.0f); std::vector<uint8_t> cov((size_t)W * H, 0);
+        for (size_t t = 0; t + 2 < idx.size(); t += 3) {   // dome in texel space, raw COLOR and world position interpolated
+            float X[3], Y[3], P[3][3]; const float* C[3];
+            for (int e = 0; e < 3; e++) {
+                X[e] = (verts[idx[t + e]].texcoord[0] - umin) / ur * W; Y[e] = (verts[idx[t + e]].texcoord[1] - vmin) / vr * H; C[e] = &g_fxHdr[idx[t + e] * 4];
+                const float* p = verts[idx[t + e]].position;
+                for (int r = 0; r < 3; r++) P[e][r] = xf[r * 4] * p[0] + xf[r * 4 + 1] * p[1] + xf[r * 4 + 2] * p[2] + xf[r * 4 + 3];
+            }
+            float area = (X[1] - X[0]) * (Y[2] - Y[0]) - (X[2] - X[0]) * (Y[1] - Y[0]); if (fabsf(area) < 1e-9f) continue;
+            int x0 = std::max(0, (int)floorf(std::min(X[0], std::min(X[1], X[2])))), x1 = std::min((int)W - 1, (int)ceilf(std::max(X[0], std::max(X[1], X[2]))));
+            int y0 = std::max(0, (int)floorf(std::min(Y[0], std::min(Y[1], Y[2])))), y1 = std::min((int)H - 1, (int)ceilf(std::max(Y[0], std::max(Y[1], Y[2]))));
+            for (int y = y0; y <= y1; y++) for (int x = x0; x <= x1; x++) {
+                float px = x + 0.5f, py = y + 0.5f;
+                float b0 = ((X[1] - px) * (Y[2] - py) - (X[2] - px) * (Y[1] - py)) / area, b1 = ((X[2] - px) * (Y[0] - py) - (X[0] - px) * (Y[2] - py)) / area, b2 = 1 - b0 - b1;
+                if (b0 < -1e-4f || b1 < -1e-4f || b2 < -1e-4f) continue;
+                size_t o = (size_t)y * W + x; cov[o] = 1;
+                for (int k = 0; k < 3; k++) { vc[o * 3 + k] = b0 * C[0][k] + b1 * C[1][k] + b2 * C[2][k]; wp[o * 3 + k] = b0 * P[0][k] + b1 * P[1][k] + b2 * P[2][k]; }
+            }
+        }
+        size_t ncov = 0; double mean[3] = {0, 0, 0};
+        for (size_t o = 0; o < cov.size(); o++) if (cov[o]) { ncov++; for (int k = 0; k < 3; k++) mean[k] += vc[o * 3 + k]; }
+        if (!ncov) return nullptr;
+        for (int pass = 0; pass < 4; pass++) {   // grow the covered area a few texels (filtering at triangle / seam edges)
+            std::vector<uint8_t> nc = cov;
+            for (uint32_t y = 0; y < H; y++) for (uint32_t x = 0; x < W; x++) {
+                size_t o = (size_t)y * W + x; if (cov[o]) continue;
+                float acc[3] = {0, 0, 0}, accp[3] = {0, 0, 0}; int n = 0;
+                for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+                    int xx = (int)x + dx, yy = (int)y + dy; if (xx < 0 || yy < 0 || xx >= (int)W || yy >= (int)H) continue;
+                    size_t q = (size_t)yy * W + xx; if (!cov[q]) continue; for (int k = 0; k < 3; k++) { acc[k] += vc[q * 3 + k]; accp[k] += wp[q * 3 + k]; } n++; }
+                if (n) { for (int k = 0; k < 3; k++) { vc[o * 3 + k] = acc[k] / n; wp[o * 3 + k] = accp[k] / n; } nc[o] = 1; }
+            }
+            cov.swap(nc);
+        }
+        for (size_t o = 0; o < cov.size(); o++) if (!cov[o]) for (int k = 0; k < 3; k++) vc[o * 3 + k] = (float)(mean[k] / ncov);
+        LayerMap lm; float O[3] = {0, 0, 0};
+        if (haveCam) { O[0] = cam.position.x; O[1] = cam.position.y; O[2] = cam.position.z; }
+        const bool layer = g_skyLayerBake && BuildLayerMap(O, lm);
+        double layerA = 0; size_t layerN = 0;
+        const float* cb = reinterpret_cast<const float*>(d.psCb.data());
+        const float *c53 = cb + 53 * 4, *c63 = cb + 63 * 4, *c65 = cb + 65 * 4;
+        Tex t; t.w = W; t.h = H; t.fmt = 87;
+        std::vector<uint8_t> lvl((size_t)W * H * 4);
+        for (uint32_t y = 0; y < H; y++) for (uint32_t x = 0; x < W; x++) {
+            size_t o = (size_t)y * W + x; float tx[4];
+            SampleTex(dt, umin + (x + 0.5f) / W * ur, vmin + (y + 0.5f) / H * vr, tx);
+            float out[4], vcol[4] = {vc[o * 3], vc[o * 3 + 1], vc[o * 3 + 2], 1.0f};
+            SkyShade(kind, cb, tx, vcol, out);
+            if (layer && cov[o]) {
+                float w[3] = {wp[o * 3] - O[0], wp[o * 3 + 1] - O[1], wp[o * 3 + 2] - O[2]}, mx, my, l[4];
+                DirToMap(w, lm.w, lm.h, mx, my); SampleMap(lm, mx, my, l);
+                for (int k = 0; k < 3; k++) out[k] = l[k] * l[3] + out[k] * (1 - l[3]);
+                layerA += l[3]; layerN++;
+            }
+            uint8_t* q = &lvl[o * 4]; q[0] = (uint8_t)lroundf(out[2] * 255); q[1] = (uint8_t)lroundf(out[1] * 255); q[2] = (uint8_t)lroundf(out[0] * 255); q[3] = 255;
+        }
+        uint32_t w = W, h = H;   // mip chain, 2 x 2 box
+        while (true) {
+            t.subs.push_back(Sub{w, h, w * 4, h, w * h * 4}); t.data.insert(t.data.end(), lvl.begin(), lvl.end());
+            if (w == 1 && h == 1) break;
+            uint32_t nw = std::max(1u, w / 2), nh = std::max(1u, h / 2); std::vector<uint8_t> nl((size_t)nw * nh * 4);
+            for (uint32_t y = 0; y < nh; y++) for (uint32_t x = 0; x < nw; x++) for (int k = 0; k < 4; k++) {
+                uint32_t xa = std::min(w - 1, x * 2), xb = std::min(w - 1, x * 2 + 1), ya = std::min(h - 1, y * 2), yb = std::min(h - 1, y * 2 + 1);
+                nl[((size_t)y * nw + x) * 4 + k] = (uint8_t)((lvl[((size_t)ya * w + xa) * 4 + k] + lvl[((size_t)ya * w + xb) * 4 + k] + lvl[((size_t)yb * w + xa) * 4 + k] + lvl[((size_t)yb * w + xb) * 4 + k] + 2) / 4);
+            }
+            lvl.swap(nl); w = nw; h = nh;
+        }
+        t.mips = (uint32_t)t.subs.size();
+        uint64_t hsh = Fnv(t.data.data(), t.data.size(), 0x5c7ULL + W);
+        for (size_t i = 0; i < verts.size(); i++) { verts[i].texcoord[0] = (verts[i].texcoord[0] - umin) / ur; verts[i].texcoord[1] = (verts[i].texcoord[1] - vmin) / vr; }
+        if (kind == 2) for (auto& v : verts) v.color = 0xFFFFFFFF;   // the vertex colour is in the bake; Remix would multiply it in again (dark, panel edges)
+        auto mit = skyMats.find(hsh); if (mit != skyMats.end()) return mit->second;
+        wchar_t name[64]; swprintf(name, 64, L"\\tex\\sky-%016llx.dds", (unsigned long long)hsh);
+        static std::wstring keep[64]; static int nkeep = 0; std::wstring& path = keep[nkeep++ % 64]; path = runDir + name;
+        if (!WriteDds(path, t)) { Log("sky bake: writing %ls failed", name); return nullptr; }
+        remixapi_MaterialInfoOpaqueEXT op{}; op.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT;
+        op.albedoConstant = {0, 0, 0}; op.opacityConstant = 1; op.roughnessConstant = 1; op.metallicConstant = 0; op.alphaTestType = 7;
+        remixapi_MaterialInfo mi{}; mi.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO; mi.pNext = &op; mi.hash = hsh;
+        mi.emissiveTexture = path.c_str(); mi.emissiveIntensity = g_skyBakeGain; mi.emissiveColorConstant = {0, 0, 0};
+        mi.spriteSheetRow = 1; mi.spriteSheetCol = 1; mi.filterMode = 1; mi.wrapModeU = 1; mi.wrapModeV = 1;
+        remixapi_MaterialHandle mh = nullptr;
+        if (rx.CreateMaterial(&mi, &mh) != REMIXAPI_ERROR_CODE_SUCCESS) { nMatFail++; Log("sky bake: CreateMaterial failed"); return nullptr; }
+        nMat++; skyMats[hsh] = mh;
+        Log("sky bake (kind %d, fog limit %.2f, v %.3f..%.3f, %zu layers): tex %u (%ux%u) u %.3f..%.3f -> %ux%u %ls, COLOR mean %.2f %.2f %.2f, cb63 %.2f cb65 %.2f cb53 %.2f, layer %s (from %.0f %.0f %.0f, mean alpha %.3f)", kind, fog.have ? fog.limit : 0.0f, vmin, vmin + vr, skyLayers.size(), texId, tit->second.w, tit->second.h,
+            umin, umax, W, H, name, mean[0] / ncov, mean[1] / ncov, mean[2] / ncov, c63[0], c65[0], c53[0], layer ? "yes" : "no", O[0], O[1], O[2], layerN ? layerA / layerN : 0.0);
+        return mh;
+    }
+    const DecTex* DecFor(uint32_t texId) {
+        auto it = decs.find(texId); if (it != decs.end()) return it->second.w ? &it->second : nullptr;
+        DecTex& d = decs[texId]; auto t = sc.texs.find(texId);
+        if (t == sc.texs.end() || !DecodeMip(t->second, 256, d)) { d = DecTex{}; return nullptr; }
+        return &d;
+    }
+    // stats
+    int nDds = 0, nDdsFail = 0, nTexMissing = 0, nFxSurfLog = 0, nMat = 0, nMatFail = 0, nMeshFail = 0, nInsane = 0;
+    // Geometry sanity before it reaches Remix: a non-finite or absurd vertex / transform can hang BVH traversal (the GPU
+    // crash, VK_ERROR_DEVICE_LOST, 16:21 in the first play-through past the intro, right at a scene fade).
+    static constexpr float kSaneLimit = 1.0e6f;   // world units (1 ~ 10 cm): 100 km
+    bool SaneVerts(const std::vector<remixapi_HardcodedVertex>& verts, const char* what) {
+        for (const auto& v : verts) for (int k = 0; k < 3; k++)
+            if (!std::isfinite(v.position[k]) || fabsf(v.position[k]) > kSaneLimit) {
+                if (nInsane++ < 20) Log("insane %s vertex (%g %g %g) of %zu: mesh dropped", what, v.position[0], v.position[1], v.position[2], verts.size());
+                return false;
+            }
+        return true;
+    }
+    std::map<std::string, int> skipReasons;
+    int lastStatic = 0, lastSkinned = 0, lastSky = 0, lastAlpha = 0, lastSkip = 0, lastFx = 0, lastUi = 0; size_t lastTris = 0;
+    float bmin[3] = {1e30f, 1e30f, 1e30f}, bmax[3] = {-1e30f, -1e30f, -1e30f};
+
+    const TexFile* DdsFor(uint32_t texId, float scale = 1.0f) {
+        uint64_t dkey = texId | (scale != 1.0f ? (uint64_t)lroundf(scale * 1000.0f) << 32 : 0);
+        auto di = ddsOf.find(dkey); if (di != ddsOf.end()) return &di->second;
+        TexFile tf;
+        auto tit = sc.texs.find(texId);
+        if (tit != sc.texs.end()) {
+            const Tex& t = tit->second;
+            tf.hash = Fnv(t.data.data(), t.data.size(), t.fmt * 31ULL + t.w);
+            if (scale != 1.0f) { int32_t sk = (int32_t)lroundf(scale * 1000.0f); tf.hash = Fnv(&sk, sizeof(sk), tf.hash); }
+            wchar_t name[64];
+            if (g_texMips < 99) swprintf(name, 64, L"\\tex\\%016llx-m%d.dds", (unsigned long long)tf.hash, g_texMips);
+            else swprintf(name, 64, L"\\tex\\%016llx.dds", (unsigned long long)tf.hash);
+            std::wstring p = runDir + name;
+            if (WriteDds(p, t, scale)) { tf.path = p; nDds++; } else nDdsFail++;
+            if (t.w >= 1024 || t.h >= 1024) Log("texture %u: %ux%u fmt %u mips %u subs %zu data %zu -> %ls", texId, t.w, t.h, t.fmt, t.mips, t.subs.size(), t.data.size(), name);
+        } else if (texId && nTexMissing++ < 12) Log("texture %u: not in the scene (material gets a white albedo)", texId);
+        return &(ddsOf[dkey] = tf);
+    }
+    static constexpr uint32_t kProbeBandsTex = 0xFFFFFFF0u;
+    // Emission mask copy of an effect texture (see WriteMaskDds) for the baked pieces.
+    const TexFile* MaskDdsFor(uint32_t texId) {
+        uint64_t dkey = texId | (2ULL << 48);
+        auto di = ddsOf.find(dkey); if (di != ddsOf.end()) return &di->second;
+        TexFile tf;
+        if (texId == kProbeBandsTex) {   // --fx-probe flag 16: 64 x 16 white, alpha bands 255 / 128 / 64 / 32 (16 texels each)
+            std::wstring p = runDir + L"\\tex\\probe-bands.dds";
+            if (FILE* f = _wfopen(p.c_str(), L"wb")) {
+                uint32_t h[31] = {};
+                h[0] = 124; h[1] = 0x1 | 0x2 | 0x4 | 0x8 | 0x1000; h[2] = 16; h[3] = 64; h[4] = 64 * 4; h[6] = 1;
+                h[18] = 32; h[19] = 0x41; h[21] = 32; h[22] = 0xff0000; h[23] = 0xff00; h[24] = 0xff; h[25] = 0xff000000; h[26] = 0x1000;
+                fwrite("DDS ", 1, 4, f); fwrite(h, 4, 31, f);
+                for (int y = 0; y < 16; y++) for (int x = 0; x < 64; x++) { static const uint8_t ab[4] = {255, 128, 64, 32}; uint8_t px[4] = {255, 255, 255, ab[x / 16]}; fwrite(px, 1, 4, f); }
+                fclose(f); tf.path = p; tf.hash = 0x70726f6265ULL;
+            }
+            return &(ddsOf[dkey] = tf);
+        }
+        auto tit = sc.texs.find(texId);
+        if (tit != sc.texs.end()) {
+            const Tex& t = tit->second;
+            tf.hash = Fnv(t.data.data(), t.data.size(), t.fmt * 31ULL + t.w) ^ 0x6d61736bULL;
+            wchar_t name[64]; swprintf(name, 64, g_fxMaskOneMip ? L"\\tex\\%016llx-mask3s.dds" : g_fxMaskLinear ? L"\\tex\\%016llx-mask2.dds" : L"\\tex\\%016llx-mask3.dds", (unsigned long long)tf.hash);
+            std::wstring p = runDir + name;
+            if (WriteMaskDds(p, t)) { tf.path = p; nDds++; } else nDdsFail++;
+        }
+        return &(ddsOf[dkey] = tf);
+    }
+    // Water ripples: the game's tangent-space normal map (NormalMapSampler; it adds a second, scrolling one) converted to the
+    // unsigned octahedral hemisphere encoding Remix reads (hemisphereDirectionToUnsignedOctahedral in its packing.slangh).
+    std::map<uint32_t, TexFile> waterNormals;
+    const TexFile* WaterNormalFor(uint32_t texId) {
+        auto it = waterNormals.find(texId); if (it != waterNormals.end()) return it->second.path.empty() ? nullptr : &it->second;
+        TexFile& tf = waterNormals[texId];
+        auto tit = sc.texs.find(texId); if (tit == sc.texs.end()) { Log("water normal map: tex %u not there", texId); return nullptr; }
+        DecTex dt; if (!DecodeMip(tit->second, 1024, dt)) { Log("water normal map: tex %u (fmt %u) not decodable", texId, tit->second.fmt); return nullptr; }
+        Tex t; t.w = dt.w; t.h = dt.h; t.fmt = 87; std::vector<uint8_t> lvl((size_t)dt.w * dt.h * 4); double mean[3] = {0, 0, 0};
+        for (size_t o = 0; o < (size_t)dt.w * dt.h; o++) {
+            float nx = (dt.px[o * 4] * 2 - 1) * g_waterRipple, ny = (dt.px[o * 4 + 1] * 2 - 1) * g_waterRipple, nz = std::max(dt.px[o * 4 + 2] * 2 - 1, 0.02f);
+            float l = sqrtf(nx * nx + ny * ny + nz * nz); nx /= l; ny /= l; nz /= l; mean[0] += nx; mean[1] += ny; mean[2] += nz;
+            float k = 1.0f / (fabsf(nx) + fabsf(ny) + nz), px = nx * k, py = ny * k;
+            uint8_t* q = &lvl[o * 4]; q[2] = (uint8_t)lroundf(((px + py) * 0.5f + 0.5f) * 255); q[1] = (uint8_t)lroundf(((px - py) * 0.5f + 0.5f) * 255); q[0] = 0; q[3] = 255;
+        }
+        uint32_t w = dt.w, h = dt.h;
+        while (true) {
+            t.subs.push_back(Sub{w, h, w * 4, h, w * h * 4}); t.data.insert(t.data.end(), lvl.begin(), lvl.end());
+            if (w == 1 && h == 1) break;
+            uint32_t nw = std::max(1u, w / 2), nh = std::max(1u, h / 2); std::vector<uint8_t> nl((size_t)nw * nh * 4);
+            for (uint32_t y = 0; y < nh; y++) for (uint32_t x = 0; x < nw; x++) for (int c = 0; c < 4; c++) {
+                uint32_t xa = std::min(w - 1, x * 2), xb = std::min(w - 1, x * 2 + 1), ya = std::min(h - 1, y * 2), yb = std::min(h - 1, y * 2 + 1);
+                nl[((size_t)y * nw + x) * 4 + c] = (uint8_t)((lvl[((size_t)ya * w + xa) * 4 + c] + lvl[((size_t)ya * w + xb) * 4 + c] + lvl[((size_t)yb * w + xa) * 4 + c] + lvl[((size_t)yb * w + xb) * 4 + c] + 2) / 4);
+            }
+            lvl.swap(nl); w = nw; h = nh;
+        }
+        t.mips = (uint32_t)t.subs.size();
+        uint64_t hsh = Fnv(t.data.data(), t.data.size(), 0x77a7e2ULL);
+        wchar_t name[64]; swprintf(name, 64, L"\\tex\\waternrm-%016llx.dds", (unsigned long long)hsh);
+        std::wstring path = runDir + name;
+        if (!WriteDds(path, t)) { Log("water normal map: writing %ls failed", name); return nullptr; }
+        tf.path = path; tf.hash = hsh; size_t n = (size_t)dt.w * dt.h;
+        Log("water normal map: tex %u (%ux%u fmt %u) -> %ls, mean normal %.3f %.3f %.3f, ripple x %.2f", texId, tit->second.w, tit->second.h, tit->second.fmt, name, mean[0] / n, mean[1] / n, mean[2] / n, g_waterRipple);
+        return &tf;
+    }
+    remixapi_MaterialHandle MaterialFor(uint32_t texId, int mode, int alphaRef) {
+        auto key = std::make_pair(texId, mode | (alphaRef << 8));
+        auto it = mats.find(key); if (it != mats.end()) return it->second;
+        if (mode & 0x800000) {   // water (see g_water)
+            remixapi_MaterialInfoTranslucentEXT tr{}; tr.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_TRANSLUCENT_EXT;
+            tr.refractiveIndex = g_waterIor; tr.transmittanceColor = {g_waterColor[0], g_waterColor[1], g_waterColor[2]};
+            tr.transmittanceMeasurementDistance = g_waterDist; tr.thinWallThickness_hasvalue = 0; tr.useDiffuseLayer = 0;
+            remixapi_MaterialInfo mi{}; mi.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO; mi.pNext = &tr;
+            const TexFile* nf = g_waterRipple > 0 ? WaterNormalFor(texId) : nullptr;
+            if (nf) mi.normalTexture = nf->path.c_str();
+            float pk[6] = {g_waterColor[0], g_waterColor[1], g_waterColor[2], g_waterDist, g_waterIor, g_waterRipple}; mi.hash = Fnv(pk, sizeof(pk), (nf ? nf->hash : 0x3A7E2000ULL) + texId);
+            mi.spriteSheetRow = 1; mi.spriteSheetCol = 1; mi.spriteSheetFps = 0; mi.filterMode = 1; mi.wrapModeU = 1; mi.wrapModeV = 1;
+            remixapi_MaterialHandle h = nullptr; remixapi_ErrorCode e = rx.CreateMaterial(&mi, &h);
+            if (e != REMIXAPI_ERROR_CODE_SUCCESS) { nMatFail++; h = nullptr; } else nMat++;
+            Log("water material (normal map tex %u): colour %.2f %.2f %.2f at %.0f units, ior %.2f -> %d", texId, g_waterColor[0], g_waterColor[1], g_waterColor[2], g_waterDist, g_waterIor, (int)e);
+            mats[key] = h; return h;
+        }
+        const TexFile* tf = DdsFor(texId, ((mode & 0x100000) && !(mode & 4)) ? g_chrTex : 1.0f);   // 0x100000: character (skinned)
+        remixapi_MaterialInfoOpaqueEXT op{}; op.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT;
+        op.albedoConstant = {1, 1, 1}; op.opacityConstant = 1; op.roughnessConstant = g_roughness; op.metallicConstant = 0;
+        op.alphaTestType = alphaRef > 0 ? 6 : 7; op.alphaReferenceValue = (uint8_t)alphaRef;   // 6 = greater or equal, 7 = always
+        if (mode & 1) { op.blendType_hasvalue = 1; op.blendType_value = 0; }
+        if (mode & 2) { op.albedoConstant = {0, 0, 0}; op.roughnessConstant = 1; }
+        if (mode & 4) { op.blendType_hasvalue = 1; op.blendType_value = 1; }   // AlphaEmissive: dst + src * alpha (additive light)
+        op.enableDlssControlMask = 1; op.dlssControlMaskIntensity = 1; op.dlssControlMaskToneStrength = 0.3f; op.dlssControlMaskStructuralStrength = 0.7f;
+        remixapi_MaterialInfo mi{}; mi.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO; mi.pNext = &op;
+        int mk = key.second; mi.hash = Fnv(&mk, sizeof(mk), tf->hash ? tf->hash : 0xFF0000ULL + texId);   // content based: stable across runs
+        mi.albedoTexture = tf->path.empty() ? nullptr : tf->path.c_str();
+        mi.emissiveIntensity = (mode & 2) ? ((mode & 0x10000) ? g_uiIntensity : g_skyEmissive) : 0; mi.emissiveColorConstant = {0, 0, 0};   // 0x10000: opaque overlay
+        if (mode & 2) { mi.emissiveTexture = mi.albedoTexture; mi.albedoTexture = nullptr; }   // emissive only: the albedo texture
+                                                                                             // overrode the black constant (lit sky)
+        if (mode & 4) {   // effect: emissive = constant colour (from COLOR0, see MakeFxMesh) masked by the blend opacity
+            uint32_t q = (uint32_t)(mode >> 4) & 0xFFF;   // Remix ignores emissiveColorConstant when an emissive texture is set
+            mi.emissiveTexture = (g_fxMode == 1 || g_fxMode == 2 || ((mode & 8) && g_uiMode == 1)) ? mi.albedoTexture : nullptr; mi.emissiveIntensity = g_fxMode == 0 ? 0.0f : (mode & 8) ? g_uiIntensity : g_fxIntensity;
+            if (g_fxHue && !(mode & 8)) mi.emissiveIntensity *= ((mode >> 16) & 15) * (2.0f / 15.0f) * 0.5f;   // game: tex x 2c = tex x hue x max
+            float tint[3] = {1, 1, 1};
+            auto tit = sc.texs.find(texId); if (tit != sc.texs.end() && (g_fxMode == 3 || (g_fxTint && !(mode & 8)))) TexTint(tit->second, tint);
+            mi.emissiveColorConstant = {((q >> 8) & 15) / 15.0f * tint[0], ((q >> 4) & 15) / 15.0f * tint[1], (q & 15) / 15.0f * tint[2]};
+            if (g_fxDebugColor[0] >= 0 && !(mode & 8)) mi.emissiveColorConstant = {g_fxDebugColor[0], g_fxDebugColor[1], g_fxDebugColor[2]};
+            if (fxLogged.insert(texId).second) Log("fx material tex %u (%ux%u fmt %u): tint %.2f %.2f %.2f, colour %.2f %.2f %.2f", texId, tit != sc.texs.end() ? tit->second.w : 0,
+                                     tit != sc.texs.end() ? tit->second.h : 0, tit != sc.texs.end() ? tit->second.fmt : 0, tint[0], tint[1], tint[2],
+                                     mi.emissiveColorConstant.x, mi.emissiveColorConstant.y, mi.emissiveColorConstant.z);
+        }
+        if ((mode & 0x100000) && !(mode & 6) && g_chrAmbient > 0 && mi.albedoTexture) {   // character ambient (see g_chrAmbient)
+            mi.emissiveTexture = mi.albedoTexture; mi.emissiveIntensity = g_chrAmbient; mi.emissiveColorConstant = {1, 1, 1};
+        }
+        if ((mode & 4) && (mode & 0x400000)) {   // baked effect piece (MakeFxMesh): hue x level, brightness in vertex alpha, no texture
+            uint32_t q = (uint32_t)(mode >> 4) & 0xFFF;
+            float hue[3] = {((q >> 8) & 15) / 15.0f, ((q >> 4) & 15) / 15.0f, (q & 15) / 15.0f};
+            if (!g_fxBakeTex) mi.albedoTexture = nullptr;   // else the emission mask (WriteMaskDds): Remix emits the albedo, so the
+            else {                                           // original colour came through instead of the hue (pink/cyan speckle,
+                const TexFile* tt = MaskDdsFor(texId);       // the beige puff live-v22); the hue rides in the vertex colour
+                mi.albedoTexture = tt->path.empty() ? nullptr : tt->path.c_str();
+            }
+            mi.emissiveTexture = nullptr;
+            op.albedoConstant = {hue[0], hue[1], hue[2]}; op.opacityConstant = 1;
+            mi.emissiveColorConstant = {hue[0], hue[1], hue[2]};
+            mi.emissiveIntensity = BakeLevel((mode >> 16) & 15) * g_fxBakeGain;
+        }
+        mi.spriteSheetRow = 1; mi.spriteSheetCol = 1; mi.spriteSheetFps = 0;
+        mi.filterMode = 1; mi.wrapModeU = 1; mi.wrapModeV = 1;
+        remixapi_MaterialHandle h = nullptr;
+        remixapi_ErrorCode e = rx.CreateMaterial(&mi, &h);
+        if (e != REMIXAPI_ERROR_CODE_SUCCESS) { nMatFail++; Log("CreateMaterial(tex %u) -> %d", texId, (int)e); h = nullptr; } else nMat++;
+        mats[key] = h;
+        return h;
+    }
+    // Additive effect mesh: one surface per quantised vertex colour, rgb = min(2 COLOR0.rgb, 1) in 1/15 steps (material key
+    // mode = 4 | q << 4); the colour becomes the material's emissive constant, alpha stays per vertex through the blend.
+    bool fxAlphaBlendNext = false; int nFogBankLog = 0; std::map<uint32_t, float> fxTexLevel;
+    float FxTexLevel(uint32_t texId) {   // alpha-weighted mean of the texture's brightest channel (display values)
+        auto it = fxTexLevel.find(texId); if (it != fxTexLevel.end()) return it->second;
+        float lv = 1.0f; const DecTex* dt = DecFor(texId);
+        if (dt && dt->w) { double sa = 0, sc2 = 0; for (size_t o = 0; o + 3 < dt->px.size(); o += 4) { double a = dt->px[o + 3]; sa += a; sc2 += a * std::max(dt->px[o], std::max(dt->px[o + 1], dt->px[o + 2])); } if (sa > 1e-6) lv = (float)(sc2 / sa); }
+        Log("fx texture %u: mean level %.3f", texId, lv);
+        return fxTexLevel[texId] = lv;
+    }
+    float FxBg() const {   // display level behind the scene's effects: from its fog colour through the lit shader's curve
+        if (g_fxBg > -1.5f) return std::max(0.0f, g_fxBg);
+        if (!fog.have) return 0.0f;
+        float l = 0.3f * fog.color[0] + 0.59f * fog.color[1] + 0.11f * fog.color[2];
+        float t = std::min(l, 0.4f) * 2.1f + std::min(std::max(l, 0.4f), 0.58f) * 1.08f - 0.47f;
+        return std::min(0.25f, std::max(0.0f, 0.65f * t));
+    }
+    remixapi_MeshHandle MakeFxMesh(uint64_t hash, std::vector<remixapi_HardcodedVertex>& verts, const std::vector<uint32_t>& idx, uint32_t texId, bool ui = false) {
+        // The game adds a x colour in display (gamma) space; Remix adds linear light. Over black that is alpha' = a^g. Over a
+        // background of display level B the same display step S = a C is worth (B + S)^g - B^g of linear light, far more than
+        // S^g when S is small: the ruins' mist (a 0.03..0.11 over B ~ 0.17) rounded to nothing. Un-baked effects use B from the
+        // scene (FxBg); an alpha-blended one (fog banks) steps by a (C - B). Faint uniform-colour meshes move brightness from
+        // the colour level into the alpha (8 bits of alpha held 1..5 steps).
+        const float fxB = (!ui && !fxBakeNext) ? FxBg() : 0.0f; const bool fxBlendA = fxAlphaBlendNext; fxAlphaBlendNext = false;
+        const float fxT = fxB > 0 ? FxTexLevel(texId) : 1.0f;   // the material emits the colour level whatever the texture's rgb: fold its mean in here
+        if (!ui && g_fxAlphaGamma != 1.0f) {
+            std::vector<float> A(verts.size()); float amax = 0;
+            for (size_t i = 0; i < verts.size(); i++) {
+                const uint32_t c = verts[i].color; float a = std::min(1.0f, 2.0f * (c >> 24) / 255.0f), mx = 0;
+                for (int j = 0; j < 3; j++) mx = std::max(mx, 2.0f * ((c >> (16 - 8 * j)) & 255) / 255.0f);
+                if (fxB > 0 && mx > 1e-3f) {
+                    float Cv = std::min(1.0f, mx), S = a * (fxBlendA ? std::max(0.0f, Cv * fxT - fxB) : Cv * fxT) * (fxBlendA ? g_fogBankGain : 1.0f);
+                    A[i] = S > 1e-5f ? (powf(fxB + S, g_fxAlphaGamma) - powf(fxB, g_fxAlphaGamma)) / powf(Cv, g_fxAlphaGamma) : 0.0f;
+                } else A[i] = powf(a, g_fxAlphaGamma);
+                A[i] = std::min(1.0f, A[i]); amax = std::max(amax, A[i]);
+            }
+            // 8 bits of alpha hold a faint mesh in 1..5 steps: round each vertex up or down by a fixed per-vertex dither so the
+            // mean is kept (many sheets overlap). Moving brightness into the vertex rgb instead is not an option: Remix's
+            // emission follows the vertex rgb non-linearly (see g_fxHueLum; a 5 x darker colour came out ~40 x dimmer, bank2).
+            const float f = 1.0f; const bool dither = fxB > 0 && amax > 0 && amax < 0.08f;
+            for (size_t i = 0; i < verts.size(); i++) {
+                float q = std::min(1.0f, A[i]) * 0.5f * 255.0f, r = 0.5f;
+                if (dither) { uint32_t hsh = (uint32_t)i * 2654435761u; hsh ^= hsh >> 15; hsh *= 2246822519u; hsh ^= hsh >> 13; r = 1.0f - (hsh & 0xFFFF) / 65536.0f; }
+                uint32_t na = (uint32_t)std::min(255.0f, floorf(q + r));
+                verts[i].color = (verts[i].color & 0x00FFFFFFu) | na << 24;
+            }
+            if (fxBlendA && amax > 0 && nFogBankLog < 3) { nFogBankLog++; Log("fog bank: %zu vertices, background %.2f, texture level %.2f, alpha' max %.3f%s", verts.size(), fxB, fxT, amax, dither ? ", dithered" : ""); (void)f; }
+        }
+        std::map<uint32_t, std::vector<uint32_t>> groups;
+        auto qOf = [](const float x2c[3]) -> uint32_t {   // hue (4 bits per channel) | level << 12 (max in 2/15 steps, up to 2)
+            float mx = std::max(x2c[0], std::max(x2c[1], x2c[2])); uint32_t b = (uint32_t)std::min(15L, lroundf(mx * 7.5f)), q = 0;
+            if (!b) return 0;
+            for (int j = 0; j < 3; j++) q = (q << 4) | (uint32_t)lroundf(std::max(0.0f, x2c[j]) / mx * 15.0f);
+            return q | b << 12;
+        };
+        const bool bake = !ui && fxBakeNext && g_fxBakeN > 0 && g_fxHdr.size() == verts.size() * 4 && !(fxBakeNearLimit && fxBakeBgNext >= 0);
+        const bool sheetBake = fxBakeSheet; fxLastBaked = false;
+        fxBakeNext = false; fxBakeNearLimit = false; fxBakeSheet = false;
+        const double tBake = bake ? Now() : 0;
+        if (bake) {   // the game per grid vertex (VS: o1 = 2 COLOR0; PS dcd859b2: rgb = min(t.rgb o1.rgb, 1) a, a = t.a o1.a; ONE/ONE)
+            const DecTex* dt = DecFor(texId);
+            const DecTex* dc = g_fxBakeTex ? DecAwFor(texId) : dt;   // colour source
+            const size_t nt = idx.size() / 3;
+            std::vector<remixapi_HardcodedVertex> nv; std::vector<float> E; std::vector<uint32_t> triN(nt, 0), triO(nt, 0);
+            float emax = 0; size_t ndegen = 0;
+            // Stack-sum acceleration (live: the glitter sheets re-bake every frame): per triangle its uv basis, size and quad
+            // partner; triangles binned by uv bounding box into a G x G grid, lists in ascending order (pair skip below).
+            // Screen mode (g_fxBakeScreen, camera known): the same in view-plane coordinates (x / z, y / z from the camera), where
+            // the game adds the layers; each covering triangle contributes its own texel there.
+            struct TriUv { float u0, v0, ax, ay, bx, by, den, sz; bool ok, pairNext; };
+            const bool scr = g_fxBakeScreen && haveCam;
+            const float* XF = fxXfNext;
+            auto project = [&](const float* p, float* o) -> bool {
+                float w[3], d[3];
+                for (int r = 0; r < 3; r++) w[r] = XF[r * 4] * p[0] + XF[r * 4 + 1] * p[1] + XF[r * 4 + 2] * p[2] + XF[r * 4 + 3];
+                d[0] = w[0] - cam.position.x; d[1] = w[1] - cam.position.y; d[2] = w[2] - cam.position.z;
+                float z = d[0] * cam.forward.x + d[1] * cam.forward.y + d[2] * cam.forward.z; if (!(z > 1e-3f)) return false;
+                o[0] = (d[0] * cam.right.x + d[1] * cam.right.y + d[2] * cam.right.z) / z; o[1] = (d[0] * cam.up.x + d[1] * cam.up.y + d[2] * cam.up.z) / z;
+                return std::isfinite(o[0]) && std::isfinite(o[1]);
+            };
+            std::vector<float> pj; std::vector<uint8_t> pjOk;
+            if (scr) { pj.resize(verts.size() * 2); pjOk.resize(verts.size()); for (size_t i = 0; i < verts.size(); i++) pjOk[i] = project(verts[i].position, &pj[i * 2]); }
+            auto crd = [&](uint32_t vi, int k) -> float { return scr ? pj[vi * 2 + k] : verts[vi].texcoord[k]; };
+            std::vector<TriUv> tu(nt); float gmin[2] = {1e30f, 1e30f}, gmax[2] = {-1e30f, -1e30f};
+            for (size_t t2 = 0; t2 < nt; t2++) {
+                const remixapi_HardcodedVertex* U[3] = {&verts[idx[t2 * 3]], &verts[idx[t2 * 3 + 1]], &verts[idx[t2 * 3 + 2]]};
+                const uint32_t I0 = idx[t2 * 3], I1 = idx[t2 * 3 + 1], I2 = idx[t2 * 3 + 2];
+                TriUv& r = tu[t2]; r.u0 = crd(I0, 0); r.v0 = crd(I0, 1);
+                r.ax = crd(I1, 0) - r.u0; r.ay = crd(I1, 1) - r.v0; r.bx = crd(I2, 0) - r.u0; r.by = crd(I2, 1) - r.v0;
+                r.den = r.ax * r.by - r.ay * r.bx; r.ok = fabsf(r.den) >= 1e-12f && std::isfinite(r.den);
+                if (scr) r.ok &= pjOk[I0] && pjOk[I1] && pjOk[I2] && fabsf(r.den) >= 1e-14f;
+                for (int e = 0; e < 3 && r.ok; e++) for (int k = 0; k < 2; k++) r.ok &= fabsf(U[e]->texcoord[k]) <= 1e4f;
+                r.sz = 0; for (int e = 0; e < 3; e++) { float l2 = 0; for (int k = 0; k < 3; k++) { float q = U[(e + 1) % 3]->position[k] - U[e]->position[k]; l2 += q * q; } r.sz = std::max(r.sz, l2); }
+                r.pairNext = false;
+                if (t2 + 1 < nt) { int sh = 0; for (int e = 0; e < 3; e++) for (int e2 = 0; e2 < 3; e2++) sh += idx[t2 * 3 + e] == idx[(t2 + 1) * 3 + e2]; r.pairNext = sh >= 2; }
+                if (r.ok) for (int e = 0; e < 3; e++) for (int k = 0; k < 2; k++) { float x = crd(idx[t2 * 3 + e], k); gmin[k] = std::min(gmin[k], x); gmax[k] = std::max(gmax[k], x); }
+            }
+            const int G = 32; std::vector<std::vector<uint32_t>> grid(G * G);
+            float gs[2] = {gmax[0] > gmin[0] ? G / (gmax[0] - gmin[0]) : 0.0f, gmax[1] > gmin[1] ? G / (gmax[1] - gmin[1]) : 0.0f};
+            auto cellOf = [&](float x, int k) { return std::min(G - 1, std::max(0, (int)floorf((x - gmin[k]) * gs[k]))); };
+            for (size_t t2 = 0; t2 < nt; t2++) {
+                if (!tu[t2].ok) continue;
+                float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
+                for (int e = 0; e < 3; e++) for (int k = 0; k < 2; k++) { float x = crd(idx[t2 * 3 + e], k); lo[k] = std::min(lo[k], x); hi[k] = std::max(hi[k], x); }
+                const float eps = scr ? 1e-6f : 1e-4f;
+                for (int gy = cellOf(lo[1] - eps, 1); gy <= cellOf(hi[1] + eps, 1); gy++) for (int gx = cellOf(lo[0] - eps, 0); gx <= cellOf(hi[0] + eps, 0); gx++) grid[gy * G + gx].push_back((uint32_t)t2);
+            }
+            for (size_t t = 0; t < nt; t++) {
+                const remixapi_HardcodedVertex* V[3] = {&verts[idx[t * 3]], &verts[idx[t * 3 + 1]], &verts[idx[t * 3 + 2]]};
+                const float* C[3] = {&g_fxHdr[idx[t * 3] * 4], &g_fxHdr[idx[t * 3 + 1] * 4], &g_fxHdr[idx[t * 3 + 2] * 4]};
+                float e1[3], e2[3], cr[3], uvext = 0; bool bad = false;
+                for (int k = 0; k < 3; k++) { e1[k] = V[1]->position[k] - V[0]->position[k]; e2[k] = V[2]->position[k] - V[0]->position[k]; }
+                cr[0] = e1[1] * e2[2] - e1[2] * e2[1]; cr[1] = e1[2] * e2[0] - e1[0] * e2[2]; cr[2] = e1[0] * e2[1] - e1[1] * e2[0];
+                for (int e = 0; e < 3; e++) {
+                    for (int k = 0; k < 2; k++) bad |= !std::isfinite(V[e]->texcoord[k]) || fabsf(V[e]->texcoord[k]) > 1e4f;
+                    for (int k = 0; k < 4; k++) bad |= !std::isfinite(C[e][k]);
+                    const remixapi_HardcodedVertex* W = V[(e + 1) % 3];
+                    float du = (W->texcoord[0] - V[e]->texcoord[0]) * (dt ? dt->w : 64), dv = (W->texcoord[1] - V[e]->texcoord[1]) * (dt ? dt->h : 64);
+                    uvext = std::max(uvext, sqrtf(du * du + dv * dv));
+                }
+                if (bad || cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2] < 1e-12f) { ndegen++; continue; }   // e.g. [0,0,0] on a 0xCDCDCDCD vertex
+                const int N = std::max(1, std::min(g_fxBakeN, (int)ceilf(uvext / std::max(1, sheetBake ? g_fxBakeSheetTexels : g_fxBakeTexels))));
+                triN[t] = (uint32_t)N; triO[t] = (uint32_t)nv.size();
+                for (int i = 0; i <= N; i++) for (int j = 0; j <= N - i; j++) {
+                    float w[3] = {(float)i / N, (float)j / N, 0}; w[2] = 1 - w[0] - w[1];
+                    remixapi_HardcodedVertex v{}; float c[4], uv[2], tx[4] = {1, 1, 1, 1};
+                    for (int k = 0; k < 3; k++) { v.position[k] = w[0] * V[0]->position[k] + w[1] * V[1]->position[k] + w[2] * V[2]->position[k];
+                                                  v.normal[k] = w[0] * V[0]->normal[k] + w[1] * V[1]->normal[k] + w[2] * V[2]->normal[k]; }
+                    float nl = sqrtf(v.normal[0] * v.normal[0] + v.normal[1] * v.normal[1] + v.normal[2] * v.normal[2]);
+                    if (nl > 1e-6f && std::isfinite(nl)) for (float& x : v.normal) x /= nl; else { v.normal[0] = v.normal[2] = 0; v.normal[1] = 1; }
+                    for (int k = 0; k < 2; k++) v.texcoord[k] = uv[k] = w[0] * V[0]->texcoord[k] + w[1] * V[1]->texcoord[k] + w[2] * V[2]->texcoord[k];
+                    for (int k = 0; k < 4; k++) c[k] = 2.0f * (w[0] * C[0][k] + w[1] * C[1][k] + w[2] * C[2][k]);
+                    if (dc) SampleTex(*dc, uv[0], uv[1], tx);
+                    float a = std::max(0.0f, (g_fxBakeTex && dt ? 1.0f : tx[3]) * c[3]);   // tex.a: Remix, per pixel
+                    float lay[3], f[3] = {1, 1, 1}, txh[3] = {tx[0], tx[1], tx[2]};
+                    if (g_fxBakeTex && dt) {   // the mask carries tex.a x max(rgb) per texel: here only the hue of the colour
+                        float mx = std::max(tx[0], std::max(tx[1], tx[2]));
+                        for (int k = 0; k < 3; k++) txh[k] = mx > 1e-4f ? tx[k] / mx : 1.0f;
+                    }
+                    for (int k = 0; k < 3; k++) lay[k] = std::min(std::max(0.0f, txh[k] * c[k]), 1.0f) * a;
+                    if (g_fxBakeBg >= 0 || g_fxBakeClip > 0 || g_fxBakeGamma != 1.0f) {   // stack sum at this uv (layers of this draw at about this place), in game units with tex.a
+                        float S[3] = {0, 0, 0}, ta = (g_fxBakeTex && dt) ? tx[3] : 1.0f, q[2] = {uv[0], uv[1]};
+                        bool qok = !scr || project(v.position, q);
+                        static const std::vector<uint32_t> kNone;
+                        const std::vector<uint32_t>& cand = qok ? grid[cellOf(q[1], 1) * G + cellOf(q[0], 0)] : kNone;
+                        size_t skip = (size_t)-1;   // the other half of a quad that already counted
+                        for (uint32_t t2 : cand) {
+                            if (t2 == skip) continue;
+                            const TriUv& r = tu[t2];
+                            const remixapi_HardcodedVertex* U[3] = {&verts[idx[t2 * 3]], &verts[idx[t2 * 3 + 1]], &verts[idx[t2 * 3 + 2]]};
+                            float px = q[0] - r.u0, py = q[1] - r.v0;
+                            float b1 = (px * r.by - py * r.bx) / r.den, b2 = (r.ax * py - r.ay * px) / r.den, b0 = 1 - b1 - b2;
+                            if (b0 < -1e-4f || b1 < -1e-4f || b2 < -1e-4f) continue;
+                            const float* tk = tx; float ta2 = ta, tx2[4];
+                            if (scr) {   // this triangle's own texel at the point
+                                float u2 = b0 * U[0]->texcoord[0] + b1 * U[1]->texcoord[0] + b2 * U[2]->texcoord[0];
+                                float v2 = b0 * U[0]->texcoord[1] + b1 * U[1]->texcoord[1] + b2 * U[2]->texcoord[1];
+                                tx2[0] = tx2[1] = tx2[2] = tx2[3] = 1; if (dc) SampleTex(*dc, u2, v2, tx2);
+                                tk = tx2; ta2 = (g_fxBakeTex && dt) ? tx2[3] : 1.0f;
+                            } else {
+                                float P[3], d2 = 0;
+                                for (int k = 0; k < 3; k++) { P[k] = b0 * U[0]->position[k] + b1 * U[1]->position[k] + b2 * U[2]->position[k]; d2 += (P[k] - v.position[k]) * (P[k] - v.position[k]); }
+                                if (d2 > 0.35f * 0.35f * r.sz) continue;   // another particle with the same sprite elsewhere
+                            }
+                            const float* D[3] = {&g_fxHdr[idx[t2 * 3] * 4], &g_fxHdr[idx[t2 * 3 + 1] * 4], &g_fxHdr[idx[t2 * 3 + 2] * 4]};
+                            float c2[4]; for (int k = 0; k < 4; k++) c2[k] = 2.0f * (b0 * D[0][k] + b1 * D[1][k] + b2 * D[2][k]);
+                            for (int k = 0; k < 3; k++) S[k] += std::min(std::max(0.0f, tk[k] * c2[k]), 1.0f) * std::max(0.0f, c2[3]) * ta2;
+                            if (r.pairNext) skip = t2 + 1;   // the other half of this quad shares the diagonal: do not count it twice
+                        }
+                        for (int k = 0; k < 3; k++) if (S[k] > 1e-6f) {
+                            float T;
+                            if (g_fxBakeBg >= 0) { float B = std::min(fxBakeBgNext >= 0 ? fxBakeBgNext : g_fxBakeBgRgb[0] >= 0 ? g_fxBakeBgRgb[k] : g_fxBakeBg, 0.99f); T = powf(B + std::min(S[k], 1 - B), 2.2f) - powf(B, 2.2f); }
+                            else { T = g_fxBakeClip > 0 ? std::min(S[k], g_fxBakeClip) : S[k]; if (g_fxBakeGamma != 1.0f) T = powf(T, g_fxBakeGamma); }
+                            f[k] = T / S[k];
+                        }
+                    }
+                    // per-channel clipping may desaturate a layer towards white but never lift a channel above the layer's
+                    // strongest one: with the red of the 1000 sun halo (10 concentric quads, red with rising green) clipped
+                    // and the green not, the outer yellow rings turned green
+                    const int mk = lay[0] >= lay[1] ? (lay[0] >= lay[2] ? 0 : 2) : (lay[1] >= lay[2] ? 1 : 2);
+                    const float top = lay[mk] * f[mk];
+                    if (g_fxBakeDebug == texId && (nv.size() % 97) == 0)
+                        Log("fx bake debug tex %u: uv %.3f %.3f tx %.2f %.2f %.2f %.2f c %.2f %.2f %.2f %.2f lay %.3f %.3f %.3f f %.3f %.3f %.3f", texId, uv[0], uv[1],
+                            tx[0], tx[1], tx[2], tx[3], c[0], c[1], c[2], c[3], lay[0], lay[1], lay[2], f[0], f[1], f[2]);
+                    for (int k = 0; k < 3; k++) {
+                        float g = std::min(lay[k] * f[k], top);   // x g_fxBakeGain in the material
+                        E.push_back(g); emax = std::max(emax, g);
+                    }
+                    nv.push_back(v);
+                }
+            }
+            std::vector<float> bright(nv.size(), 0.0f); std::vector<uint32_t> hueRgb(nv.size(), 0xFFFFFFu);
+            if (emax > 0) {   // per vertex: hue (max channel 1) and the brightness Remix needs for it
+                emax = 0;
+                for (size_t k = 0; k < nv.size(); k++) {
+                    float m = std::max(E[k * 3], std::max(E[k * 3 + 1], E[k * 3 + 2])); if (!(m > 0)) continue;
+                    float v[3]; uint32_t rgb = 0;
+                    for (int c = 0; c < 3; c++) {
+                        float h = std::min(1.0f, std::max(0.0f, E[k * 3 + c] / m));
+                        v[c] = g_fxHueLum ? (h <= 0.0031308f ? h * 12.92f : 1.055f * powf(h, 1.0f / 2.4f) - 0.055f) : h;
+                        uint32_t b = (uint32_t)std::min(255.0f, v[c] * 255.0f + 0.5f); v[c] = b / 255.0f; rgb = rgb << 8 | b;
+                    }
+                    float y = g_fxHueLum ? std::max(0.05f, 0.2126f * v[0] + 0.7152f * v[1] + 0.0722f * v[2]) : 1.0f;
+                    bright[k] = m / y; hueRgb[k] = rgb; emax = std::max(emax, bright[k]);
+                }
+            }
+            if (emax > 0) {
+                const float am2 = std::max(0.01f, g_fxBakeAlphaMax * g_fxBakeAlphaMax);
+                uint32_t L = 0; while (L < 15 && BakeLevel(L) * am2 < emax) L++;
+                const float inv = 1.0f / BakeLevel(L);   // vertex alpha = sqrt(brightness / level); Remix emits alpha^2 x level x gain
+                for (size_t k = 0; k < nv.size(); k++) {   // rgb = hue (sRGB, max channel 255)
+                    uint32_t al = (uint32_t)std::min(255.0f, sqrtf(std::min(1.0f, bright[k] * inv)) * 255.0f + 0.5f);
+                    nv[k].color = al << 24 | hueRgb[k];
+                }
+                const uint32_t base = (uint32_t)verts.size(); size_t npiece = 0;
+                verts.insert(verts.end(), nv.begin(), nv.end());
+                for (size_t t = 0; t < nt; t++) {
+                    const int N = (int)triN[t]; if (!N) continue;
+                    const uint32_t o = triO[t];
+                    auto gi = [N](int i, int j) { return i * (N + 1) - i * (i - 1) / 2 + j; };   // row i holds N + 1 - i points
+                    auto piece = [&](int a0, int a1, int a2) {
+                        uint32_t ia[3] = {o + (uint32_t)a0, o + (uint32_t)a1, o + (uint32_t)a2};
+                        uint32_t amax = 0;
+                        for (uint32_t x : ia) amax = std::max(amax, nv[x].color >> 24);
+                        if (amax == 0) return;
+                        auto& g = groups[0xFFFu | L << 12 | 1u << 18];   // white material (hue per vertex) at level L; bit 18 -> mode 0x400000
+                        g.push_back(base + ia[0]); g.push_back(base + ia[1]); g.push_back(base + ia[2]); npiece++;
+                    };
+                    for (int i = 0; i < N; i++) for (int j = 0; j < N - i; j++) {
+                        piece(gi(i, j), gi(i + 1, j), gi(i, j + 1));
+                        if (j < N - i - 1) piece(gi(i + 1, j), gi(i + 1, j + 1), gi(i, j + 1));
+                    }
+                }
+                if (nFxSurfLog++ < 60) Log("fx bake: tex %u, %zu triangles (%zu degenerate) -> %zu pieces, max %.2f -> level %u (%.2f), %zu surfaces%s", texId, nt,
+                                           ndegen, npiece, emax, L, BakeLevel(L), groups.size(), dt ? "" : " (no texture)");
+            }
+            if (g_fxBakeDebug == texId && !nv.empty()) {
+                float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f}, ulo[2] = {1e30f, 1e30f}, uhi[2] = {-1e30f, -1e30f}; int hist[5] = {};
+                for (const auto& v : nv) {
+                    float w[3]; for (int r = 0; r < 3; r++) w[r] = fxXfNext[r * 4] * v.position[0] + fxXfNext[r * 4 + 1] * v.position[1] + fxXfNext[r * 4 + 2] * v.position[2] + fxXfNext[r * 4 + 3];
+                    for (int r = 0; r < 3; r++) { lo[r] = std::min(lo[r], w[r]); hi[r] = std::max(hi[r], w[r]); }
+                    for (int k = 0; k < 2; k++) { ulo[k] = std::min(ulo[k], v.texcoord[k]); uhi[k] = std::max(uhi[k], v.texcoord[k]); }
+                    hist[std::min(4u, (v.color >> 24) / 52)]++;
+                }
+                Log("fx bake debug tex %u mesh: %zu verts world %.0f..%.0f %.0f..%.0f %.0f..%.0f uv %.3f..%.3f %.3f..%.3f alpha hist %d %d %d %d %d (0..255 / 52)", texId, nv.size(),
+                    lo[0], hi[0], lo[1], hi[1], lo[2], hi[2], ulo[0], uhi[0], ulo[1], uhi[1], hist[0], hist[1], hist[2], hist[3], hist[4]);
+            }
+            g_fxHdr.clear();
+            bakeVerts += nv.size();
+            // Each surface gets only its own vertices: sharing the whole array handed Remix (surfaces x all grid vertices)
+            std::vector<remixapi_MeshInfoSurfaceTriangles> surfs;
+            std::vector<std::vector<remixapi_HardcodedVertex>> gv(groups.size()); std::vector<std::vector<uint32_t>> gix(groups.size());
+            size_t gk = 0;
+            for (auto& g : groups) {
+                if (g.second.size() < 3) { gk++; continue; }
+                std::unordered_map<uint32_t, uint32_t> remap; remap.reserve(g.second.size());
+                auto& V = gv[gk]; auto& I = gix[gk]; I.reserve(g.second.size());
+                for (uint32_t x : g.second) {
+                    auto it = remap.find(x);
+                    if (it == remap.end()) { it = remap.emplace(x, (uint32_t)V.size()).first; V.push_back(verts[x]); }
+                    I.push_back(it->second);
+                }
+                remixapi_MeshInfoSurfaceTriangles st{}; st.vertices_values = V.data(); st.vertices_count = V.size();
+                st.indices_values = I.data(); st.indices_count = I.size(); st.skinning_hasvalue = 0;
+                st.material = MaterialFor(texId, 4 | (int)(g.first << 4), 0);
+                surfs.push_back(st); gk++;
+            }
+            bakeMs += (Now() - tBake) * 1000.0; fxLastBaked = !surfs.empty();
+            if (surfs.empty()) return nullptr;
+            if (!SaneVerts(verts, "fx bake")) return nullptr;
+            remixapi_MeshInfo mi{}; mi.sType = REMIXAPI_STRUCT_TYPE_MESH_INFO; mi.hash = hash; mi.surfaces_values = surfs.data(); mi.surfaces_count = surfs.size();
+            remixapi_MeshHandle mh = nullptr;
+            remixapi_ErrorCode e = rx.CreateMesh(&mi, &mh);
+            if (e != REMIXAPI_ERROR_CODE_SUCCESS) { if (nMeshFail++ < 10) Log("CreateMesh(fx bake) -> %d", (int)e); return nullptr; }
+            return mh;
+        }
+        g_fxHdr.clear();   // consumed: never reused by a later draw of the same size
+        for (size_t t = 0; t + 2 < idx.size(); t += 3) {
+            uint32_t c = verts[idx[t]].color, q = 0;
+            if (g_fxHue) {   // q = hue (4 bits per channel) | brightness level << 12 (max of 2 COLOR0 in 2/15 steps)
+                float x[3], mx = 0; for (int j = 0; j < 3; j++) { x[j] = 2.0f * ((c >> (16 - 8 * j)) & 255) / 255.0f; mx = std::max(mx, x[j]); }
+                uint32_t b = (uint32_t)std::min(15L, lroundf(mx * 7.5f));
+                if (b) for (int j = 0; j < 3; j++) q = (q << 4) | (uint32_t)lroundf(x[j] / mx * 15.0f);
+                q |= b << 12; if (!b) q = 0;
+            } else
+                for (int sh = 16; sh >= 0; sh -= 8) { float x = std::min(1.0f, 2.0f * ((c >> sh) & 255) / 255.0f); q = (q << 4) | (uint32_t)lroundf(x * 15.0f); }
+            auto& g = groups[q]; g.insert(g.end(), idx.begin() + t, idx.begin() + t + 3);
+        }
+        std::vector<remixapi_MeshInfoSurfaceTriangles> surfs;
+        for (auto& g : groups) {
+            if (g.first == 0 || g.second.size() < 3) continue;   // black adds nothing; an empty surface crashes Remix
+            remixapi_MeshInfoSurfaceTriangles st{}; st.vertices_values = verts.data(); st.vertices_count = verts.size();
+            st.indices_values = g.second.data(); st.indices_count = g.second.size(); st.skinning_hasvalue = 0;
+            if (st.indices_count == 0 || st.indices_count % 3 || nFxSurfLog < 20) {
+                uint32_t mxi = 0; for (uint32_t x : g.second) mxi = std::max(mxi, x);
+                if (st.indices_count == 0 || st.indices_count % 3 || mxi >= verts.size()) { nFxSurfLog++; Log("fx surface q %08x: %zu indices, max index %u, %zu vertices", g.first, g.second.size(), mxi, verts.size()); }
+            }
+            st.material = MaterialFor(texId, 4 | (ui ? 8 : 0) | (int)(g.first << 4), 0);   // bit 3: overlay
+            surfs.push_back(st);
+        }
+        if (surfs.empty() || !SaneVerts(verts, "fx")) return nullptr;
+        remixapi_MeshInfo mi{}; mi.sType = REMIXAPI_STRUCT_TYPE_MESH_INFO; mi.hash = hash; mi.surfaces_values = surfs.data(); mi.surfaces_count = surfs.size();
+        remixapi_MeshHandle mh = nullptr;
+        remixapi_ErrorCode e = rx.CreateMesh(&mi, &mh);
+        if (e != REMIXAPI_ERROR_CODE_SUCCESS) { if (nMeshFail++ < 10) Log("CreateMesh(fx) -> %d", (int)e); return nullptr; }
+        return mh;
+    }
+    remixapi_MeshHandle MakeMesh(uint64_t hash, const std::vector<remixapi_HardcodedVertex>& verts, const std::vector<uint32_t>& idx, remixapi_MaterialHandle mat) {
+        if (verts.empty() || idx.size() < 3 || !SaneVerts(verts, "mesh")) return nullptr;
+        for (uint32_t x : idx) if (x >= verts.size()) { if (nInsane++ < 20) Log("mesh index %u >= %zu vertices: dropped", x, verts.size()); return nullptr; }
+        remixapi_MeshInfoSurfaceTriangles surf{}; surf.vertices_values = verts.data(); surf.vertices_count = verts.size();
+        surf.indices_values = idx.data(); surf.indices_count = idx.size(); surf.skinning_hasvalue = 0; surf.material = mat;
+        remixapi_MeshInfo mi{}; mi.sType = REMIXAPI_STRUCT_TYPE_MESH_INFO; mi.hash = hash; mi.surfaces_values = &surf; mi.surfaces_count = 1;
+        remixapi_MeshHandle mh = nullptr;
+        remixapi_ErrorCode e = rx.CreateMesh(&mi, &mh);
+        if (e != REMIXAPI_ERROR_CODE_SUCCESS) { if (nMeshFail++ < 10) Log("CreateMesh -> %d", (int)e); return nullptr; }
+        return mh;
+    }
+    static uint64_t StaticKey(const Scene& sc, const Draw& d, const DrawMeta& m) {
+        uint64_t h = Fnv(&d.r.layoutId, 4);
+        auto lit = sc.layouts.find(d.r.layoutId);
+        if (lit != sc.layouts.end()) for (auto& e : lit->second) if (e.slot < 8) {
+            uint32_t k[4] = {d.r.vb[e.slot], sc.live ? 0 : d.r.vbVer[e.slot], d.r.stride[e.slot], d.r.vbOff[e.slot]};
+            h = Fnv(k, sizeof(k), h);
+        }
+        uint32_t k[9] = {d.r.ib, sc.live ? 0 : d.r.ibVer, d.r.ibFmt, d.r.ibOff, d.r.start, d.r.count, (uint32_t)d.r.base, m.tex, (uint32_t)(m.mode | (m.alphaRef << 8) | (m.vertexColor << 16))};
+        return Fnv(k, sizeof(k), h);
+    }
+    static bool UsesDynamic(const Scene& sc, const Draw& d) {   // contents change between frames: never cache
+        auto lit = sc.layouts.find(d.r.layoutId); if (lit == sc.layouts.end()) return false;
+        for (auto& e : lit->second) if (e.slot < 8) { const Buf* b = sc.FindBuf(d.r.vb[e.slot], d.r.vbVer[e.slot]); if (b && b->usage == 2) return true; }
+        const Buf* ib = sc.FindBuf(d.r.ib, d.r.ibVer);
+        return ib && ib->usage == 2;
+    }
+    // Turn a frame's draws into instances. Previous frame's skinned meshes are retired (destroyed after the next Present).
+    void BuildFrame(const std::vector<Draw>& draws) {
+        for (auto h : transient) retired.push_back(h);
+        transient.clear(); insts.clear(); haveCam = false; uiOnly = false; placeholder = false; haveChr = false; skyNear = 1e30f; domeNow = nullptr;
+        for (const Draw& d : draws)
+            if (IsChrLit(PsHash(d)) && d.psCb.size() >= 421 * 16) {
+                const float* cb = reinterpret_cast<const float*>(d.psCb.data());
+                for (int i = 0; i < 6; i++) memcpy(&chrSet[i * 3], cb + (415 + i) * 4, 12);
+                for (int k = 0; k < 3; k++) chrSet[18 + k] = cb[26 * 4 + k] + cb[30 * 4 + k] + cb[31 * 4 + k] * cb[31 * 4 + 3];
+                haveChr = true; break;
+            }
+        lastStatic = lastSkinned = lastSky = lastAlpha = lastSkip = lastFx = lastUi = 0; lastTris = 0; bakeMs = 0; bakeVerts = 0;
+        skyLayers.clear(); skyLayerKey = 0;
+        if (g_skyBake && g_skyLayerBake)
+            for (const Draw& d : draws) {
+                const int lk = SkyKind(PsHash(d));
+                if (lk != 2 || !d.r.blendEnable || !sc.IsMain3D(d) || d.psCb.size() < 67 * 16) continue;
+                DrawMeta lm; GetMeta(sc, d, lm); if (lm.skinned || UsesDynamic(sc, d)) continue;
+                uint64_t sk = StaticKey(sc, d, lm);
+                auto e = skyLayerIs.find(sk);
+                if (e == skyLayerIs.end()) {   // the lit shader draws everything: only sky sized sheets are layers
+                    std::vector<remixapi_HardcodedVertex> lv; std::vector<uint32_t> li; std::vector<float> keep = g_fxHdr;
+                    const char* err = BuildVerts(sc, d, lm, lv, li); g_fxHdr.swap(keep);
+                    e = skyLayerIs.emplace(sk, !err && WorldExtent(lv, lm.xf) > kSkyExtent).first;
+                }
+                if (!e->second) continue;
+                skyLayers.push_back(&d);
+                skyLayerKey = Fnv(d.psCb.data() + 53 * 16, 14 * 16, Fnv(&sk, 8, skyLayerKey)) | 1;
+            }
+        if (g_skyBake && g_skyLayerBake && skyLayers.empty())
+            for (const Draw& d : draws)
+                if (PsHash(d) == 0xf4ee4b33991208dbULL && d.r.blendEnable && sc.IsMain3D(d) && d.psCb.size() >= 66 * 16) {
+                    DrawMeta lm; GetMeta(sc, d, lm); skyLayers.push_back(&d);
+                    skyLayerKey = Fnv(d.psCb.data() + 53 * 16, 13 * 16, StaticKey(sc, d, lm)) | 1; break;   // cb53..65 + buffers
+                }
+        std::vector<const Draw*> ui;
+        std::vector<remixapi_HardcodedVertex> verts; std::vector<uint32_t> idx;
+        for (const Draw& d : draws) {
+            bool fx = false;
+            if (!g_hideSeq.empty() && g_hideSeq.count(d.r.seq)) continue;
+            if (!sc.IsMain3D(d)) {
+                if (int k = (g_ui || g_uiFromGame) ? sc.UiKind(d) : 0) { if (!g_uiFromGame && (g_uiKinds >> k & 1)) ui.push_back(&d); continue; }   // after the loop: needs the camera
+                if (!g_effects || !sc.IsEffect(d)) continue;
+                fx = true;
+                {   // baked: vfxadditive ONE/ONE, and the vfxdefault glitter sheets (ONE/INV_SRC_ALPHA, same 2 COLOR math, VS
+                    uint64_t ph = PsHash(d);   // fe917e83: their tint is what makes the 1820 shimmer gold; drawn additive)
+                    bool add = ((ph == 0xdcd859b2e33c28a2ULL || ph == 0x5041113418efdc4aULL) && d.r.srcBlend == 2 && d.r.destBlend == 2) ||
+                               (ph == 0xdc8d087b034b49f9ULL && d.r.srcBlend == 5 && d.r.destBlend == 2);   // tex 2c a: the bake's layer without the clamp
+                    bool sheet = ph == 0xa7f564f9729de741ULL && d.r.srcBlend == 2 && d.r.destBlend == 6;
+                    uint32_t nt = d.r.count / 3; fxAlphaBlendNext = ph == 0xa377bbac22c47c36ULL;
+                    fxBakeNext = g_fxBake && ((add && nt <= (uint32_t)std::max(g_fxBakeTris, g_fxBakeFarTris)) || (sheet && nt <= (uint32_t)g_fxBakeSheetTris));
+                    fxBakeNearLimit = add && nt > (uint32_t)g_fxBakeTris; fxBakeSheet = sheet;
+                }
+            }
+            if (!haveCam && !fx) { haveCam = CameraFrom(sc, d, cam); if (haveCam) FogFrom(sc, d, fog); else fog.have = false; }
+            DrawMeta m; GetMeta(sc, d, m, fx);
+            Inst in{}; in.vertexColor = m.vertexColor; in.blend = (m.mode & 1) != 0; in.effect = fx; lastFx += fx; in.skinned = m.skinned;
+            float scl[3] = {1, 1, 1};
+            if (!m.skinned) { ColumnScales(m.xf, scl); UnscaleXf(m.xf, scl); memcpy(m.scl, scl, sizeof(scl)); }
+            if (!m.skinned && !UsesDynamic(sc, d) && !((m.mode & 0x800000) && g_waterScroll)) {
+                uint64_t key = StaticKey(sc, d, m);
+                { int32_t q[3]; for (int c = 0; c < 3; c++) q[c] = (int32_t)lroundf(scl[c] * 1024.0f); key = Fnv(q, sizeof(q), key); }
+                if (skyLayerKey && !fx && !d.r.blendEnable && PsHash(d) == 0xf4ee4b33991208dbULL) key = Fnv(&skyLayerKey, 8, key);   // dome bakes carry the layer
+                const uint64_t baseKey = key; const bool sky2 = !fx && !d.r.blendEnable && SkyKind(PsHash(d)) == 2;
+                if (sky2 && skyBase.count(baseKey)) key = SkyKey2(baseKey);
+                auto it = cache.find(key);
+                if (it == cache.end()) {
+                    if (const char* err = BuildVerts(sc, d, m, verts, idx)) { skipReasons[err]++; lastSkip++; continue; }
+                    BakeScale(verts, scl);
+                    Cached c; c.sky = !fx && !(m.mode & 0x800000) && WorldExtent(verts, m.xf) > kSkyExtent;
+                    if (c.sky && sky2 && g_skyBake && !skyBase.count(baseKey)) { skyBase[baseKey] = true; key = SkyKey2(baseKey); }
+                    if (c.sky && sky2 && g_skyBake && g_skyDome) c.dome = BakeSkyDome(d);
+                    remixapi_MaterialHandle skyMat = (c.sky && !c.dome) ? BakeSky(d, verts, idx, m.tex, m.xf) : nullptr;
+                    if (c.sky && !c.dome) { c.skyPts.reserve(verts.size() * 3); for (const auto& v : verts) for (int r = 0; r < 3; r++) c.skyPts.push_back(m.xf[r * 4] * v.position[0] + m.xf[r * 4 + 1] * v.position[1] + m.xf[r * 4 + 2] * v.position[2] + m.xf[r * 4 + 3]); }
+                    if (fx) FxBackground(verts, m.xf);
+                    c.mesh = c.dome ? nullptr : fx ? MakeFxMesh(key, verts, idx, m.tex) : MakeMesh(key, verts, idx, skyMat ? skyMat : MaterialFor(m.tex, m.mode | (c.sky ? 2 : 0), m.alphaRef));
+                    c.fxBaked = fx && fxLastBaked;
+                    it = cache.emplace(key, c).first;
+                    if (!c.sky && !fx) { float lo[3], hi[3]; WorldExtent(verts, m.xf, lo, hi); for (int r = 0; r < 3; r++) { bmin[r] = std::min(bmin[r], lo[r]); bmax[r] = std::max(bmax[r], hi[r]); } }
+                }
+                if (it->second.dome) { domeNow = it->second.dome; lastSky++; continue; }   // the sky is a dome light: no mesh
+                if (!it->second.mesh) { lastSkip++; continue; }
+                if (it->second.sky && (m.mode & 1) && !g_skyLayers) continue;
+                if (it->second.sky && haveCam) { const std::vector<float>& q = it->second.skyPts; float best = skyNear * skyNear;
+                    for (size_t k = 0; k + 2 < q.size(); k += 3) { float dx = q[k] - cam.position.x, dy = q[k + 1] - cam.position.y, dz = q[k + 2] - cam.position.z; best = std::min(best, dx * dx + dy * dy + dz * dz); }
+                    skyNear = sqrtf(best); }
+                in.mesh = it->second.mesh; memcpy(in.xf.matrix, m.xf, 48); in.fxBaked = it->second.fxBaked;
+                in.category = (it->second.sky && g_skyCamera) ? REMIXAPI_INSTANCE_CATEGORY_BIT_SKY : 0;
+                lastSky += it->second.sky; lastStatic++;
+            } else {
+                if (const char* err = BuildVerts(sc, d, m, verts, idx)) { skipReasons[err]++; lastSkip++; continue; }
+                if (!m.skinned) BakeScale(verts, scl);
+                int mode = m.mode;
+                if (!m.skinned && !fx && !(m.mode & 0x800000) && WorldExtent(verts, m.xf) > kSkyExtent) { mode |= 2; lastSky++; }
+                if (m.skinned && stretchLogs < 40) {   // diagnostic: skinned triangles should be small (characters ~ 20 units tall)
+                    float worst = 0;
+                    for (size_t t = 0; t + 2 < idx.size(); t += 3)
+                        for (int e = 0; e < 3; e++) {
+                            const float* a = verts[idx[t + e]].position; const float* b = verts[idx[t + (e + 1) % 3]].position;
+                            worst = std::max(worst, sqrtf((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2])));
+                        }
+                    if (worst > 30) { stretchLogs++; Log("stretched skinned draw seq %u vs %u (cloth %d, bones %d): longest edge %.0f", d.r.seq, d.r.vsId, m.vs->cloth, m.vs->bonesSize / 64, worst); }
+                }
+                if (fx) FxBackground(verts, m.xf);
+                remixapi_MeshHandle mh = fx ? MakeFxMesh(transientHash++, verts, idx, m.tex) : MakeMesh(transientHash++, verts, idx, MaterialFor(m.tex, mode | (m.skinned ? 0x100000 : 0), m.alphaRef));
+                in.fxBaked = fx && fxLastBaked;
+                if (!mh) { lastSkip++; continue; }
+                transient.push_back(mh);
+                in.mesh = mh; memcpy(in.xf.matrix, m.xf, 48);
+                (m.skinned ? lastSkinned : lastStatic)++; lastTris += idx.size() / 3;
+            }
+            lastAlpha += m.alphaRef > 0;
+            insts.push_back(in);
+        }
+        placeholder = !haveCam || PlaceholderCamera();
+        uiOnly = !haveCam && !ui.empty();
+        if (haveCam && placeholder) OverlayCamera();
+        if (g_fxProbeL >= 0 && haveCam) {   // probe: baked-effect material at the 2116 mask's opaque texel, white hue, level L.
+            static remixapi_MeshHandle probe[3] = {};   // NDC x -0.7: 1 quad alpha a; -0.4: 10 quads alpha a; -0.1: 1 quad alpha 255
+            static const int nq0[3] = {1, 10, 1}; int nq[3]; for (int k = 0; k < 3; k++) nq[k] = (g_fxProbeCol[k] || (g_fxProbeFlip & 16)) ? 1 : nq0[k];
+            for (int pi = 0; pi < 3; pi++) {
+                if (!probe[pi]) {
+                    const float D = g_fxProbeD, tH = 1.0f / 3.0f, tW = tH * 16.0f / 9.0f, hs = 3.0f * D / 60.0f;
+                    const float nx = -0.7f + 0.3f * pi, ny = 0.55f;
+                    const uint32_t al = (pi == 2 && !g_fxProbeCol[2] && !(g_fxProbeFlip & 16)) ? 255u : (uint32_t)std::min(255, std::max(0, g_fxProbeA));
+                    std::vector<remixapi_HardcodedVertex> V; std::vector<uint32_t> I;
+                    for (int q = 0; q < nq[pi]; q++) {
+                        float d = D + 0.5f * q * D / 60.0f, c[3];
+                        c[0] = cam.position.x + cam.forward.x * d + cam.right.x * nx * d * tW + cam.up.x * ny * d * tH;
+                        c[1] = cam.position.y + cam.forward.y * d + cam.right.y * nx * d * tW + cam.up.y * ny * d * tH;
+                        c[2] = cam.position.z + cam.forward.z * d + cam.right.z * nx * d * tW + cam.up.z * ny * d * tH;
+                        const float sx[4] = {-1, 1, 1, -1}, sy[4] = {-1, -1, 1, 1};
+                        uint32_t b = (uint32_t)V.size();
+                        for (int k = 0; k < 4; k++) {
+                            remixapi_HardcodedVertex v{};
+                            v.position[0] = c[0] + (cam.right.x * sx[k] + cam.up.x * sy[k]) * hs;
+                            v.position[1] = c[1] + (cam.right.y * sx[k] + cam.up.y * sy[k]) * hs;
+                            v.position[2] = c[2] + (cam.right.z * sx[k] + cam.up.z * sy[k]) * hs;
+                            const float ns = (g_fxProbeFlip & 1) ? 1.0f : -1.0f;   // flip 1: normal away from the camera; 2: winding reversed
+                            v.normal[0] = ns * cam.forward.x; v.normal[1] = ns * cam.forward.y; v.normal[2] = ns * cam.forward.z;
+                            v.texcoord[0] = 0.125f; v.texcoord[1] = 0.4685f; v.color = al << 24 | 0xFFFFFFu;
+                            if (g_fxProbeFlip & 8) v.color = al << 24 | 0xFF2000u;   // 8: red hue (the halo's)
+                            if (g_fxProbeCol[pi]) v.color = al << 24 | (g_fxProbeCol[pi] & 0xFFFFFFu);
+                            if (g_fxProbeFlip & 4) { v.texcoord[0] = sx[k] < 0 ? 0.004f : 0.246f; v.texcoord[1] = sy[k] < 0 ? 0.499f : 0.438f; }   // 4: the halo sprite
+                            if (g_fxProbeFlip & 16) { v.texcoord[0] = ((pi + 1) * 16 + 8) / 64.0f; v.texcoord[1] = 0.5f; }   // 16: texture alpha 128 / 64 / 32
+                            V.push_back(v);
+                        }
+                        uint32_t ix[6] = {b, b + 1, b + 2, b, b + 2, b + 3};
+                        if (g_fxProbeFlip & 2) { std::swap(ix[1], ix[2]); std::swap(ix[4], ix[5]); }
+                        I.insert(I.end(), ix, ix + 6);
+                    }
+                    remixapi_MeshInfoSurfaceTriangles st{}; st.vertices_values = V.data(); st.vertices_count = V.size();
+                    st.indices_values = I.data(); st.indices_count = I.size(); st.skinning_hasvalue = 0;
+                    st.material = MaterialFor((g_fxProbeFlip & 16) ? kProbeBandsTex : 2116, 4 | (int)((0xFFFu | (uint32_t)g_fxProbeL << 12 | 1u << 18) << 4), 0);
+                    remixapi_MeshInfo mi{}; mi.sType = REMIXAPI_STRUCT_TYPE_MESH_INFO; mi.hash = 0x9b0be0000ULL + pi; mi.surfaces_values = &st; mi.surfaces_count = 1;
+                    if (rx.CreateMesh(&mi, &probe[pi]) != REMIXAPI_ERROR_CODE_SUCCESS) probe[pi] = nullptr;
+                    Log("fx probe %d: %d quads alpha %u level %d (%.2f x gain %.2f) -> %p", pi, nq[pi], al, g_fxProbeL, BakeLevel(g_fxProbeL), g_fxBakeGain, (void*)probe[pi]);
+                }
+                if (!probe[pi]) continue;
+                Inst in{}; in.mesh = probe[pi]; in.xf.matrix[0][0] = in.xf.matrix[1][1] = in.xf.matrix[2][2] = 1;
+                in.effect = true; in.fxBaked = true; in.vertexColor = true; in.blend = true; lastFx++;
+                insts.push_back(in);
+            }
+        }
+        if (!ui.empty()) BuildUI(ui, verts, idx);
+    }
+    // Overlay quads -> world-space quads on a plane g_uiDistance in front of the camera, at the same screen position
+    // (NDC from the draw's own orthographic WVP). Rendered like the additive effects (texture albedo x COLOR0 emission).
+    void BuildUI(const std::vector<const Draw*>& ui, std::vector<remixapi_HardcodedVertex>& verts, std::vector<uint32_t>& idx) {
+        if (!haveCam) OverlayCamera();   // no 3D pass this frame (boot notice, logo)
+        float th = tanf(cam.fovYInDegrees * 0.5f / 57.29578f), tw = th * cam.aspect;
+        const remixapi_Float3D& P = cam.position; const remixapi_Float3D& F = cam.forward; const remixapi_Float3D& U = cam.up; const remixapi_Float3D& R = cam.right;
+        int layer = 0;
+        for (const Draw* dp : ui) {
+            const Draw& d = *dp;
+            int kind = sc.UiKind(d);
+            float dist = g_uiDistance - 0.002f * layer++;   // later draws slightly nearer (layered logo quads)
+            DrawMeta m; GetMeta(sc, d, m, true);
+            uint32_t col = 0;   // kinds 2/3: no COLOR0 in the layout; colour (x 0.5, PS2 scale) from the PS constants
+            if (kind != 1) {
+                m.tex = d.r.srv[0]; m.vertexColor = true;
+                const float* pc = (const float*)d.psCb.data(); size_t npc = d.psCb.size() / 4;
+                float c[4] = {1, 1, 1, 1};
+                if (kind == 3 && npc >= 4) for (int i = 0; i < 4; i++) c[i] = pc[i];
+                if (kind == 2 && npc >= 85 * 4) for (int i = 0; i < 4; i++) c[i] = pc[84 * 4 + i] * pc[63 * 4 + i];
+                auto b8 = [](float x) { return (uint32_t)std::min(255.0f, std::max(0.0f, x * 127.5f + 0.5f)); };
+                col = (b8(c[3]) << 24) | (b8(c[0]) << 16) | (b8(c[1]) << 8) | b8(c[2]);
+            }
+            if (const char* err = BuildVerts(sc, d, m, verts, idx)) { skipReasons[std::string("ui: ") + err]++; continue; }
+            const float* M = kind == 3 ? (const float*)d.vsCb.data() : (const float*)(d.vsCb.data() + m.vs->wvp);
+            for (auto& v : verts) {
+                float x = v.position[0], y = v.position[1], z = v.position[2], cx, cy;
+                if (kind == 3) {
+                    float px = M[0] * x + M[1] * y + M[3], py = M[4] * x + M[5] * y + M[7];
+                    cx = M[20] * px + M[21] * py + M[28]; cy = M[24] * px + M[25] * py + M[29];
+                    v.texcoord[0] = M[12] * x + M[13] * y + M[15]; v.texcoord[1] = M[16] * x + M[17] * y + M[19];
+                } else { cx = M[0] * x + M[1] * y + M[2] * z + M[3]; cy = M[4] * x + M[5] * y + M[6] * z + M[7]; }
+                if (kind != 1) v.color = col;
+                float sx = cx * tw * dist, sy = cy * th * dist;
+                v.position[0] = P.x + F.x * dist + R.x * sx + U.x * sy;
+                v.position[1] = P.y + F.y * dist + R.y * sx + U.y * sy;
+                v.position[2] = P.z + F.z * dist + R.z * sx + U.z * sy;
+                v.normal[0] = -F.x; v.normal[1] = -F.y; v.normal[2] = -F.z;
+            }
+            // The logo layers (kind 2) are opaque black outside the artwork and cover each other (depth tested, later layer
+            // nearer). Remix's AlphaEmissive blend is additive whatever the blend factors (tried SRC_ALPHA/ONE_MINUS_SRC_ALPHA:
+            // no change), so they are opaque emissive quads; the nearest layer wins. No alpha test: the transparent strip
+            // would be black on black anyway, and an alpha-tested transient quad rebuilt every frame (opacity micromaps)
+            // went with heap corruption in the live host (two runs, 0xC0000374).
+            bool opaque = kind == 2;
+            remixapi_MeshHandle mh = opaque ? MakeMesh(transientHash++, verts, idx, MaterialFor(m.tex, 2 | 0x10000, 0))
+                                            : MakeFxMesh(transientHash++, verts, idx, m.tex, true);
+            if (!mh) continue;
+            transient.push_back(mh);
+            Inst in{}; in.mesh = mh; in.vertexColor = !opaque && m.vertexColor; in.effect = !opaque; in.ui = true; in.uiKind = kind;
+            float id[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}; memcpy(in.xf.matrix, id, 48);
+            insts.push_back(in); lastUi++;
+        }
+    }
+    // The keeper: one black, unlit triangle of 1 unit, 5 km below the origin (no scene reaches it, no camera resolves it).
+    // Its only job is to be an instance in every frame that has a camera (see g_keeper). Lives until Reset().
+    remixapi_MeshHandle keeper = nullptr; remixapi_MaterialHandle keeperMat = nullptr; bool keeperFailed = false;
+    int DrawKeeper() {
+        if (keeperFailed) return 0;
+        if (!keeper) {
+            remixapi_MaterialInfoOpaqueEXT op{}; op.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT;
+            op.albedoConstant = {0, 0, 0}; op.opacityConstant = 1; op.roughnessConstant = 1; op.metallicConstant = 0; op.alphaTestType = 7;
+            remixapi_MaterialInfo mi{}; mi.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO; mi.pNext = &op; mi.hash = 0x4b45455045520001ULL;
+            mi.emissiveIntensity = 0; mi.emissiveColorConstant = {0, 0, 0};
+            mi.spriteSheetRow = 1; mi.spriteSheetCol = 1; mi.spriteSheetFps = 0; mi.filterMode = 1; mi.wrapModeU = 1; mi.wrapModeV = 1;
+            if (rx.CreateMaterial(&mi, &keeperMat) != REMIXAPI_ERROR_CODE_SUCCESS) keeperMat = nullptr;
+            std::vector<remixapi_HardcodedVertex> v(3); std::vector<uint32_t> ix = {0, 1, 2};
+            const float p[3][3] = {{0, 0, 0}, {1, 0, 0}, {0, 0, 1}};
+            for (int k = 0; k < 3; k++) { memcpy(v[k].position, p[k], 12); v[k].normal[1] = 1; v[k].color = 0xFF000000u; }
+            keeper = keeperMat ? MakeMesh(0x4b45455045520002ULL, v, ix, keeperMat) : nullptr;
+            Log("keeper instance: material %p, mesh %p", (void*)keeperMat, (void*)keeper);
+            if (!keeper) { keeperFailed = true; return 1; }
+        }
+        remixapi_InstanceInfo ii{}; ii.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO; ii.mesh = keeper; ii.doubleSided = 1;
+        ii.transform.matrix[0][0] = ii.transform.matrix[1][1] = ii.transform.matrix[2][2] = 1; ii.transform.matrix[1][3] = -50000.0f;
+        return rx.DrawInstance(&ii) != REMIXAPI_ERROR_CODE_SUCCESS ? 1 : 0;
+    }
+    int Submit(bool hidden = false) {   // camera + instances for one Remix frame (hidden: camera only = black); returns error count
+        int errs = 0;
+        if (!haveCam) return 0;
+        remixapi_CameraInfo ci{}; ci.sType = REMIXAPI_STRUCT_TYPE_CAMERA_INFO; ci.pNext = &cam; ci.type = REMIXAPI_CAMERA_TYPE_WORLD;
+        if (g_skyCamera) { ci.type = REMIXAPI_CAMERA_TYPE_SKY; if (rx.SetupCamera(&ci) != REMIXAPI_ERROR_CODE_SUCCESS) errs++; ci.type = REMIXAPI_CAMERA_TYPE_WORLD; }
+        if (rx.SetupCamera(&ci) != REMIXAPI_ERROR_CODE_SUCCESS) errs++;
+        if (g_keeper) errs += DrawKeeper();   // never a camera without an instance (see g_keeper)
+        if (domeNow && !hidden && rx.DrawLightInstance(domeNow) != REMIXAPI_ERROR_CODE_SUCCESS) errs++;
+        for (auto& in : insts) {
+            if (hidden && !in.ui) continue;   // black: only the overlay (credits on black)
+            remixapi_InstanceInfo ii{}; ii.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO; ii.categoryFlags = in.category | (in.effect ? g_fxCategory : 0); ii.mesh = in.mesh; ii.transform = in.xf; ii.doubleSided = 1;
+            remixapi_InstanceInfoBlendEXT be{};
+            if (in.effect) {   // additive effect: colour = tex x COLOR0 x 2, alpha = tex.a x COLOR0.a x 2, dst += colour x alpha
+                be.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_BLEND_EXT; be.alphaBlendEnabled = 1;
+                be.srcColorBlendFactor = 6; be.dstColorBlendFactor = 1; be.colorBlendOp = 0;            // VK src alpha / one / add
+                be.srcAlphaBlendFactor = 1; be.dstAlphaBlendFactor = 1; be.alphaBlendOp = 0; be.writeMask = 0xF;
+                // Colour: black (SelectArg1 of a black TFactor). Remix adds blended albedo as light by itself (a dim, wrongly
+                // coloured haze that ignores the texture rgb); the light comes from the material's emissive constant instead.
+                be.textureColorOperation = (g_fxMode == 0 || g_fxMode == 2) ? 4 : 1; be.textureColorArg1Source = (g_fxMode == 0 || g_fxMode == 2 || g_fxMode == 4) ? 1 : 3; be.textureColorArg2Source = 2;
+                be.textureAlphaOperation = in.vertexColor ? (g_fxAlpha2x ? 4 : 3) : 1; be.textureAlphaArg1Source = 1; be.textureAlphaArg2Source = 2;
+                be.alphaTestCompareOp = 7; be.tFactor = g_fxMode == 3 ? 0xFFFFFFFF : 0xFF000000;
+                if (in.fxBaked) {   // baked: mask x hue; alpha = mask.a x vertex.a (no 2x: the bake encodes sqrt(brightness / level))
+                    be.textureColorOperation = 3; be.textureColorArg1Source = 1; be.textureColorArg2Source = 2;
+                    be.textureAlphaOperation = 3; be.textureAlphaArg1Source = 1; be.textureAlphaArg2Source = 2;
+                }
+                else if (g_fxMode == 4 && g_fxAlbedo < 0.999f) {   // albedo = texture x grey TFactor
+                    uint32_t g = (uint32_t)std::min(255.0f, std::max(0.0f, g_fxAlbedo * 255.0f + 0.5f));
+                    be.textureColorOperation = 3; be.textureColorArg1Source = 1; be.textureColorArg2Source = 3; be.tFactor = 0xFF000000 | g << 16 | g << 8 | g;
+                }
+                ii.pNext = &be;
+            } else if (in.vertexColor) {   // albedo = texture x vertex colour x 2 (the environment PS: tex * COLOR0, PS2 0.5 = 1.0)
+                be.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_BLEND_EXT; be.alphaBlendEnabled = in.blend;
+                be.srcColorBlendFactor = 6; be.dstColorBlendFactor = 7; be.colorBlendOp = 0;            // VK src alpha / one minus src alpha / add
+                be.srcAlphaBlendFactor = 1; be.dstAlphaBlendFactor = 0; be.alphaBlendOp = 0; be.writeMask = 0xF;
+                int vcm = g_vcMode == 3 && in.blend ? 2 : g_vcMode;   // residual: blended surfaces (shimmer, glow sheets) as baked
+                be.textureColorOperation = vcm == 1 ? 4 : 3; be.textureColorArg1Source = 1; be.textureColorArg2Source = 2;   // Modulate(2x)(Texture, VertexColor0)
+                if (g_envOp >= 0 && !in.blend) be.textureColorOperation = g_envOp;
+                be.textureAlphaOperation = 3; be.textureAlphaArg1Source = 1; be.textureAlphaArg2Source = 2;   // Modulate
+                be.alphaTestCompareOp = 7; be.isVertexColorBakedLighting = vcm == 2; be.tFactor = 0xFFFFFFFF;
+                ii.pNext = &be;
+            } else if (in.skinned && fabsf(g_chrAlbedo - 1.0f) > 1e-3f) {   // character: albedo = texture x vertex colour k (k <= 1, see g_chrOp)
+                uint32_t g = (uint32_t)std::min(255.0f, std::max(0.0f, g_chrAlbedo * 127.5f + 0.5f));
+                be.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_BLEND_EXT; be.alphaBlendEnabled = 0;
+                be.srcColorBlendFactor = 1; be.dstColorBlendFactor = 0; be.colorBlendOp = 0; be.srcAlphaBlendFactor = 1; be.dstAlphaBlendFactor = 0; be.writeMask = 0xF;
+                be.textureColorOperation = g_chrOp; be.textureColorArg1Source = 1; be.textureColorArg2Source = 2;   // Modulate(texture, vertex colour k)
+                be.textureAlphaOperation = 1; be.textureAlphaArg1Source = 1; be.textureAlphaArg2Source = 2;   // SelectArg1: texture alpha
+                be.alphaTestCompareOp = 7; be.tFactor = 0xFFFFFFFF; (void)g;
+                ii.pNext = &be;
+            }
+            bool saneXf = true;
+            for (int r = 0; r < 3; r++) for (int c = 0; c < 4; c++) saneXf &= std::isfinite(ii.transform.matrix[r][c]) && fabsf(ii.transform.matrix[r][c]) < kSaneLimit;
+            if (!saneXf) { if (nInsane++ < 20) Log("insane instance transform (%g %g %g / %g %g %g): skipped", ii.transform.matrix[0][0], ii.transform.matrix[1][1],
+                                                     ii.transform.matrix[2][2], ii.transform.matrix[0][3], ii.transform.matrix[1][3], ii.transform.matrix[2][3]); continue; }
+            if (rx.DrawInstance(&ii) != REMIXAPI_ERROR_CODE_SUCCESS) errs++;
+        }
+        return errs;
+    }
+    void AfterPresent() { for (auto h : retired) rx.DestroyMesh(h); retired.clear(); }
+    void Reset() {   // new game process: ids start over
+        for (auto h : transient) rx.DestroyMesh(h);
+        for (auto h : retired) rx.DestroyMesh(h);
+        for (auto& c : cache) if (c.second.mesh) rx.DestroyMesh(c.second.mesh);
+        for (auto& m : mats) if (m.second) rx.DestroyMaterial(m.second);
+        if (keeper) rx.DestroyMesh(keeper);
+        if (keeperMat) rx.DestroyMaterial(keeperMat);
+        keeper = nullptr; keeperMat = nullptr; keeperFailed = false;
+        transient.clear(); retired.clear(); cache.clear(); mats.clear(); ddsOf.clear(); insts.clear(); haveCam = false;
+        for (auto h : skyDomes) rx.DestroyLight(h); skyDomes.clear(); skyDomeOf.clear(); domeNow = nullptr; skyBase.clear(); skyLayerIs.clear();
+    }
+};
+
+// ------------------------------------------------------------------ screen fade
+// The game fades with screenfade.fx quads (hook: REC_FRAME_END fadeK/fadeC, shown = scene * fadeK + fadeC). Fades are to
+// black here, so the scene factor becomes exposure: rtx.tonemap.exposureBias = (rtx.conf value) + log2(fadeK).
+struct Fade {
+    remixapi_Interface& rx; float base = 0, cur = 1e9f; bool fading = false;
+    Fade(remixapi_Interface& r, const std::wstring& conf) : rx(r) {
+        FILE* f = _wfopen(conf.c_str(), L"r"); char line[512];
+        if (f) { while (fgets(line, sizeof(line), f)) { float v; if (sscanf(line, " rtx.tonemap.exposureBias = %f", &v) == 1) base = v; } fclose(f); }
+    }
+    void Set(float ev) {
+        if (fabsf(ev - cur) < 0.02f) return;
+        cur = ev; char v[32]; snprintf(v, sizeof(v), "%.3f", ev);
+        if (rx.SetConfigVariable) rx.SetConfigVariable("rtx.tonemap.exposureBias", v);
+    }
+    float k = 1;
+    void Apply(float kIn, const float* c, uint32_t gameFrame) {
+        k = kIn < 0 ? 0 : kIn > 1 ? 1 : kIn;
+        bool now = k < 0.999f;
+        if (now != fading) { fading = now; Log("fade %s at game frame %u (scene x %.3f, + %.2f %.2f %.2f)", now ? "on" : "off", gameFrame, k, c[0], c[1], c[2]); }
+        // black: scene not submitted. With the game's 2D layer and real alpha the fade quad itself is in the layer: no exposure
+    // fade (keyed on black, mode 1, a black fade quad is invisible: exposure fade as before).
+        Set(base + (k >= 0.999f || Black() || (g_uiFromGame && g_uiAlphaMode != 1) ? 0.0f : std::max(log2f(std::max(k, 1e-6f)), -20.0f)));
+    }
+    void Restore() { Set(base); k = 1; }
+    bool Black() const { return k < 0.004f; }
+};
+
+// ------------------------------------------------------------------ lights (lights.ini in the run dir; re-read when it changes)
+//   distant <dx> <dy> <dz>  <r> <g> <b>  <angle deg>     direction the light travels; a white surface facing it shows ~ r g b
+//   sphere  <x> <y> <z>  <radius>  <r> <g> <b>           world units (1 ~ 10 cm); r g b = surface radiance
+struct Lights {
+    remixapi_Interface& rx; std::wstring path; FILETIME stamp{}; bool have = false; double lastCheck = -10;
+    std::vector<remixapi_LightHandle> handles;
+    // "chrlights <scale> [count]": the game's own per-shot character lights (direction towards the light + colour, 3 of them)
+    // as distant lights of colour x scale, updated whenever the game changes them (frame 1000: key from (0.74, 0.66, -0.14);
+    // the campfire shots: from (-0.18, 0.755, -0.63)). The game shades them half-Lambert squared; scale calibrated by tune.
+    float chrScale = 0; int chrCount = 3; float chrAngle = 1.0f; std::vector<remixapi_LightHandle> chrHandles; float chrLast[18] = {}; bool chrValid = false;
+    Lights(remixapi_Interface& r, const std::wstring& p) : rx(r), path(p) {}
+    void ClearChr() { for (auto h : chrHandles) rx.DestroyLight(h); chrHandles.clear(); chrValid = false; }
+    void Clear() { for (auto h : handles) rx.DestroyLight(h); handles.clear(); ClearChr(); }
+    void UpdateChr(const float* set) {   // set: 3 x (dir[3], colour[3]); nullptr = keep the last
+        if (chrScale <= 0 || !set) return;
+        bool same = chrValid; for (int i = 0; i < 18 && same; i++) same = fabsf(set[i] - chrLast[i]) < 1e-3f;
+        if (same) return;
+        ClearChr(); memcpy(chrLast, set, sizeof(chrLast)); chrValid = true;
+        for (int i = 0; i < std::min(chrCount, 3); i++) {
+            const float* L = set + i * 6; const float* c = L + 3;
+            float len = sqrtf(L[0] * L[0] + L[1] * L[1] + L[2] * L[2]); if (len < 1e-4f || c[0] + c[1] + c[2] <= 0) continue;
+            remixapi_LightInfoDistantEXT dl{}; dl.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_DISTANT_EXT;
+            dl.direction = {-L[0] / len, -L[1] / len, -L[2] / len};   // Remix: the direction the light travels
+            dl.angularDiameterDegrees = chrAngle; dl.volumetricRadianceScale = 1;
+            float sa = sinf(chrAngle * 0.5f / 57.29578f), g = chrScale * g_lightScale / (sa * sa);
+            remixapi_LightInfo li{}; li.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO; li.hash = 0xC4A0ULL + i; li.pNext = &dl;
+            li.radiance = {c[0] * g, c[1] * g, c[2] * g};
+            remixapi_LightHandle h = nullptr;
+            if (rx.CreateLight(&li, &h) == REMIXAPI_ERROR_CODE_SUCCESS && h) chrHandles.push_back(h);
+        }
+        Log("lights: character lights %zu from the game x %.3f: (%.2f %.2f %.2f) %.2f %.2f %.2f | (%.2f %.2f %.2f) %.2f %.2f %.2f | (%.2f %.2f %.2f) %.2f %.2f %.2f",
+            chrHandles.size(), chrScale, set[0], set[1], set[2], set[3], set[4], set[5], set[6], set[7], set[8], set[9], set[10], set[11], set[12], set[13], set[14], set[15], set[16], set[17]);
+    }
+    void Poll(double now) {
+        if (now - lastCheck < 1.0) return;
+        lastCheck = now;
+        WIN32_FILE_ATTRIBUTE_DATA a{};
+        if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &a)) { if (have) { Clear(); have = false; Log("lights: file gone, lights cleared"); } return; }
+        if (have && CompareFileTime(&a.ftLastWriteTime, &stamp) == 0) return;
+        stamp = a.ftLastWriteTime; have = true; Load();
+    }
+    void Load() {
+        Clear(); g_resLights.clear(); chrScale = 0;
+        FILE* f = _wfopen(path.c_str(), L"r"); if (!f) return;
+        char line[512]; int n = 0, bad = 0;
+        while (fgets(line, sizeof(line), f)) {
+            char* hash = strchr(line, '#'); if (hash) *hash = 0;
+            char kind[32] = {}; float v[8] = {};
+            int k = sscanf(line, "%31s %f %f %f %f %f %f %f %f", kind, &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]);
+            if (k <= 0) continue;
+            remixapi_LightInfo li{}; li.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO; li.hash = Fnv(line, strlen(line), 0x11600 + n);
+            remixapi_LightInfoDistantEXT dl{}; remixapi_LightInfoSphereEXT sl{};
+            if (!strcmp(kind, "distant") && k >= 8) {
+                float len = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); if (len <= 0) { bad++; continue; }
+                dl.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_DISTANT_EXT; dl.direction = {v[0] / len, v[1] / len, v[2] / len};
+                dl.angularDiameterDegrees = k >= 8 ? v[6] : 0.5f; dl.volumetricRadianceScale = 1;
+                // Remix takes the disk's radiance: a white surface facing a disk of half-angle a shows radiance * sin^2(a).
+                // lights.ini gives what that surface shows, so a 1 deg sun needs radiance x 13000 (before 08:50 it was
+                // passed through raw: the sun contributed nothing, only the 120 deg fill and the fire lit the scene).
+                float sa = sinf(std::min(std::max(dl.angularDiameterDegrees, 0.01f), 179.0f) * 0.5f / 57.29578f), g = 1.0f / (sa * sa);
+                g *= g_lightScale; li.radiance = {v[3] * g, v[4] * g, v[5] * g}; li.pNext = &dl;
+            } else if (!strcmp(kind, "sphere") && k >= 8) {
+                sl.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_SPHERE_EXT; sl.position = {v[0], v[1], v[2]}; sl.radius = v[3]; sl.shaping_hasvalue = 0;
+                sl.volumetricRadianceScale = 1; li.radiance = {v[4] * g_lightScale, v[5] * g_lightScale, v[6] * g_lightScale}; li.pNext = &sl;
+                g_resLights.push_back({{v[0], v[1], v[2]}, v[3], {v[4] * g_lightScale, v[5] * g_lightScale, v[6] * g_lightScale}});
+            } else if (!strcmp(kind, "chrlights") && k >= 2) {
+                chrScale = v[0]; chrCount = k >= 3 ? (int)v[1] : 3; chrAngle = k >= 4 ? v[2] : 1.0f; n++; continue;
+            } else { bad++; continue; }
+            remixapi_LightHandle h = nullptr;
+            remixapi_ErrorCode e = rx.CreateLight(&li, &h);
+            if (e != REMIXAPI_ERROR_CODE_SUCCESS || !h) { Log("lights: CreateLight(%s) -> %d", kind, (int)e); bad++; continue; }
+            handles.push_back(h); n++;
+        }
+        fclose(f);
+        Log("lights: loaded %d from lights.ini (%d bad lines)", n, bad);
+    }
+    void Draw() { for (auto h : handles) rx.DrawLightInstance(h); for (auto h : chrHandles) rx.DrawLightInstance(h); }
+};
+
+// ------------------------------------------------------------------ pipe (live)
+// ------------------------------------------------------------------ the game's 2D layer (see g_uiLayerHost)
+struct UiLayer {
+    IDirect3DDevice9Ex* dev = nullptr; IDirect3DTexture9* tex = nullptr; uint32_t tw = 0, th = 0;
+    std::vector<uint8_t> px; uint32_t w = 0, h = 0; bool bgra = false, have = false, empty = true, dirty = false;
+    uint64_t recs = 0, uploads = 0, draws = 0, bad = 0; int errs = 0;
+    void Reset() { have = false; empty = true; dirty = false; }
+    bool OnRec(const uint8_t* q, uint32_t n) {   // REC_UI payload
+        if (n < 16) { bad++; return false; }
+        uint32_t rw = U32(q + 4), rh = U32(q + 8), flags = U32(q + 12);
+        recs++;
+        if (flags & UI_EMPTY) { empty = true; have = true; return true; }
+        if (flags & UI_SAME) return true;
+        if (!rw || !rh || rw > 8192 || rh > 8192 || n != 16 + (uint64_t)rw * rh * 4) { bad++; return false; }
+        w = rw; h = rh; bgra = (flags & UI_BGRA) != 0; px.assign(q + 16, q + n); have = true; empty = false; dirty = true;
+        return true;
+    }
+    bool LoadFile(const char* path) {   // a hook dump: the REC_UI payload with the pixels always present
+        FILE* f = fopen(path, "rb"); if (!f) return false;
+        std::vector<uint8_t> b; uint8_t tmp[65536]; size_t k;
+        while ((k = fread(tmp, 1, sizeof(tmp), f)) > 0) b.insert(b.end(), tmp, tmp + k);
+        fclose(f);
+        if (b.size() < 16) return false;
+        uint32_t fl = U32(b.data() + 12) & UI_BGRA; memcpy(b.data() + 12, &fl, 4);
+        return OnRec(b.data(), (uint32_t)b.size());
+    }
+    void Upload() {
+        if (tex && (tw != w || th != h)) { tex->Release(); tex = nullptr; }
+        if (!tex) {
+            HRESULT hr = dev->CreateTexture(w, h, 1, D3DUSAGE_DYNAMIC, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &tex, nullptr);
+            Log("ui layer: texture %ux%u hr=%08lx", w, h, hr);
+            if (FAILED(hr)) { tex = nullptr; errs++; return; }
+            tw = w; th = h;
+        }
+        D3DLOCKED_RECT lr{};
+        if (FAILED(tex->LockRect(0, &lr, nullptr, D3DLOCK_DISCARD)) || !lr.pBits) { errs++; return; }
+        static uint8_t key[256]; static float keyGamma = -1;
+        if (keyGamma != g_uiAlphaGamma) { keyGamma = g_uiAlphaGamma; for (int i = 0; i < 256; i++) key[i] = (uint8_t)std::min(255.0f, 255.0f * powf(i / 255.0f, g_uiAlphaGamma) + 0.5f); }
+        for (uint32_t y = 0; y < h; y++) {
+            const uint8_t* s = px.data() + (size_t)y * w * 4; uint8_t* d = (uint8_t*)lr.pBits + (size_t)y * lr.Pitch;
+            for (uint32_t x = 0; x < w; x++, s += 4, d += 4) {
+                uint8_t r = bgra ? s[2] : s[0], g = s[1], b = bgra ? s[0] : s[2], a = s[3];
+                if (g_uiAlphaMode == 1) a = key[std::max(r, std::max(g, b))]; else if (g_uiAlphaMode == 2) a = 255;
+                d[0] = b; d[1] = g; d[2] = r; d[3] = a;
+            }
+        }
+        tex->UnlockRect(0); uploads++; dirty = false;
+    }
+    void Draw(HWND hwnd) {   // once per Remix frame, after the instances, before Present
+        if (!dev || !have || empty || px.empty()) return;
+        if (dirty || !tex) Upload();
+        if (!tex) return;
+        RECT rc{}; GetClientRect(hwnd, &rc);
+        float W = (float)std::max(1L, rc.right), H = (float)std::max(1L, rc.bottom);
+        static const D3DMATRIX I = {{{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}}};
+        dev->SetTransform(D3DTS_WORLD, &I); dev->SetTransform(D3DTS_VIEW, &I); dev->SetTransform(D3DTS_PROJECTION, &I);
+        dev->SetVertexShader(nullptr); dev->SetPixelShader(nullptr); dev->SetFVF(D3DFVF_XYZ | D3DFVF_TEX1);
+        dev->SetRenderState(D3DRS_ZENABLE, FALSE); dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE); dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+        dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE); dev->SetRenderState(D3DRS_FOGENABLE, FALSE); dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+        dev->SetRenderState(D3DRS_STENCILENABLE, FALSE); dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE); dev->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+        dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+        dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE); dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+        dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE); dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);   // premultiplied
+        dev->SetTexture(0, tex);
+        dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1); dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+        dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1); dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+        dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE); dev->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+        dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR); dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+        dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE); dev->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE);
+        dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP); dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+        const float ox = -1.0f / W, oy = 1.0f / H;   // D3D9 half-pixel offset
+        struct V { float x, y, z, u, v; };
+        const V q[6] = {{-1 + ox, 1 + oy, 0, 0, 0}, {1 + ox, 1 + oy, 0, 1, 0}, {-1 + ox, -1 + oy, 0, 0, 1},
+                        {1 + ox, 1 + oy, 0, 1, 0}, {1 + ox, -1 + oy, 0, 1, 1}, {-1 + ox, -1 + oy, 0, 0, 1}};
+        dev->BeginScene();
+        if (FAILED(dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, q, sizeof(V)))) errs++;
+        dev->EndScene();
+        dev->SetTexture(0, nullptr);
+        draws++;
+    }
+    // Distance fog: see FogFrom. One tiny triangle far below the scene, drawn through D3D9 with the fog state set.
+    float fogLast[8] = {-1, -1, -1, -1, -1, -1, -1, -1}; int fogDraws = 0;
+    void FogDraw(remixapi_Interface& rx, const remixapi_CameraInfoParameterizedEXT& c, const FogInfo& f, float skyNear) {
+        if (!dev || !g_fog || !f.have) return;
+        const float tL = powf(std::min(1.0f, f.limit), 1.0f / f.curve), zL = f.nearZ + tL * (f.farZ - f.nearZ);   // where the game's fog reaches its limit
+        const float a = std::min(0.97f, std::max(0.01f, f.limit * g_fogStrength));                             // fog amount there
+        const float zM = zL + g_fogMatch * (f.farZ - zL);   // Remix's fog keeps rising with distance, the game's stops at the limit: meet it part way to FogFar
+        const float density = -logf(1.0f - a) / zM, start = f.nearZ, end = f.nearZ + (zM - f.nearZ) / a;
+        // the fog colour is blended in before the lit shader's output curve (PS a879989d: min(x, .4) * 2.1 + clamp(x, .4, .58) * 1.08 - .47)
+        float lin[3], m = 1e-6f; for (int i = 0; i < 3; i++) { float x = std::max(0.0f, f.color[i]) * (g_fogLook == 1 ? 0.5f + 0.5f * f.limit : 1.0f), t = std::min(x, 0.4f) * 2.1f + std::min(std::max(x, 0.4f), 0.58f) * 1.08f - 0.47f;
+                                                                 lin[i] = powf(std::min(1.0f, std::max(0.0f, t)), 2.2f); m = std::max(m, lin[i]); }
+        const float scale = m * (g_fogLook == 1 ? g_skyEmissive : g_skyBakeGain) * g_fogGain,   // look 2: the baked sky's gain, far things fade into the sky's own level
+             maxD = (g_fogMaxDist > 0 && skyNear < 1e29f) ? floorf(g_fogMaxDist * skyNear / 4.0f) * 4.0f : 65504.0f;
+        const float now[8] = {f.color[0], f.color[1], f.color[2], f.nearZ, f.farZ, f.curve, f.limit, maxD};
+        if (memcmp(now, fogLast, sizeof(now)) != 0) {
+            memcpy(fogLast, now, sizeof(now)); char v[64];
+            if (rx.SetConfigVariable) { snprintf(v, sizeof(v), "%.6f", scale); rx.SetConfigVariable("rtx.fogColorScale", v);
+                                        snprintf(v, sizeof(v), "%.1f", maxD); rx.SetConfigVariable("rtx.maxFogDistance", v); }
+            Log("fog: game colour %.3f %.3f %.3f near %.0f far %.0f curve %.3f limit %.3f -> %s, %.0f%% at %.0f units (limit reached at %.0f; density %.5f, linear %.0f..%.0f), colour scale %.4f, none beyond %.0f",
+                f.color[0], f.color[1], f.color[2], f.nearZ, f.farZ, f.curve, f.limit, g_fog == 1 ? "linear" : "exponential", a * 100, zM, zL, density, start, end, scale, maxD);
+        }
+        const float r[3] = {c.right.x, c.right.y, c.right.z}, u[3] = {c.up.x, c.up.y, c.up.z}, w[3] = {c.forward.x, c.forward.y, c.forward.z}, p[3] = {c.position.x, c.position.y, c.position.z};
+        auto dot = [](const float* x, const float* y) { return x[0] * y[0] + x[1] * y[1] + x[2] * y[2]; };
+        const D3DMATRIX V = {{{r[0], u[0], w[0], 0, r[1], u[1], w[1], 0, r[2], u[2], w[2], 0, -dot(p, r), -dot(p, u), -dot(p, w), 1}}};
+        const float h = 1.0f / tanf(c.fovYInDegrees * 0.00872665f), n = c.nearPlane, fz = c.farPlane, Q = fz / (fz - n);
+        const D3DMATRIX P = {{{h / c.aspect, 0, 0, 0, 0, h, 0, 0, 0, 0, Q, 1, 0, 0, -n * Q, 0}}};
+        static const D3DMATRIX I = {{{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}}};
+        auto fl = [](float x) { DWORD d; memcpy(&d, &x, 4); return d; };
+        auto b8 = [](float x) { return (DWORD)std::min(255.0f, std::max(0.0f, x * 255.0f + 0.5f)); };
+        dev->SetTransform(D3DTS_WORLD, &I); dev->SetTransform(D3DTS_VIEW, &V); dev->SetTransform(D3DTS_PROJECTION, &P);
+        dev->SetVertexShader(nullptr); dev->SetPixelShader(nullptr); dev->SetFVF(D3DFVF_XYZ); dev->SetTexture(0, nullptr);
+        dev->SetRenderState(D3DRS_ZENABLE, TRUE); dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE); dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+        dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE); dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE); dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+        dev->SetRenderState(D3DRS_STENCILENABLE, FALSE); dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE); dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+        dev->SetRenderState(D3DRS_TEXTUREFACTOR, 0xFF000000);
+        dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1); dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TFACTOR);
+        dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1); dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TFACTOR);
+        dev->SetRenderState(D3DRS_FOGENABLE, TRUE); dev->SetRenderState(D3DRS_FOGVERTEXMODE, D3DFOG_NONE);
+        dev->SetRenderState(D3DRS_FOGTABLEMODE, g_fog == 1 ? D3DFOG_LINEAR : D3DFOG_EXP);
+        dev->SetRenderState(D3DRS_FOGCOLOR, 0xFF000000 | (b8(lin[0] / m) << 16) | (b8(lin[1] / m) << 8) | b8(lin[2] / m));
+        dev->SetRenderState(D3DRS_FOGSTART, fl(start)); dev->SetRenderState(D3DRS_FOGEND, fl(end)); dev->SetRenderState(D3DRS_FOGDENSITY, fl(density));
+        struct FV { float x, y, z; };
+        const FV t[3] = {{0.0f, -5010.0f, 0.0f}, {0.5f, -5010.0f, 0.0f}, {0.0f, -5010.0f, 0.5f}};   // beside the keeper triangle, out of sight
+        dev->BeginScene();
+        if (FAILED(dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, t, sizeof(FV)))) errs++;
+        dev->EndScene();
+        dev->SetRenderState(D3DRS_FOGENABLE, FALSE); dev->SetRenderState(D3DRS_ZENABLE, FALSE); dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+        dev->SetTransform(D3DTS_VIEW, &I); dev->SetTransform(D3DTS_PROJECTION, &I);
+        fogDraws++;
+    }
+    void Release() { if (tex) { tex->Release(); tex = nullptr; } }
+};
+
+enum : uint32_t { REC_INT_CONNECTED = 0x10000, REC_INT_DISCONNECTED = 0x10001 };
+struct Rec { uint32_t type; std::vector<uint8_t> data; };
+struct PipeReader {
+    std::mutex m; std::deque<Rec> q;
+    std::atomic<uint64_t> bytes{0}; std::atomic<bool> ready{false};
+    void Push(Rec&& r) { std::lock_guard<std::mutex> l(m); q.push_back(std::move(r)); }
+    void Take(std::deque<Rec>& out) { std::lock_guard<std::mutex> l(m); out.swap(q); }
+    static bool ReadAll(HANDLE h, void* p, size_t n) {
+        uint8_t* b = (uint8_t*)p;
+        while (n) { DWORD got = 0; if (!ReadFile(h, b, (DWORD)std::min<size_t>(n, 1u << 24), &got, nullptr) || !got) return false; b += got; n -= got; }
+        return true;
+    }
+    void Run() {
+        for (;;) {
+            HANDLE h = CreateNamedPipeA(FFXRTX_PIPE, PIPE_ACCESS_INBOUND, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                                        1, 0, 64u << 20, 0, nullptr);
+            if (h == INVALID_HANDLE_VALUE) { Log("pipe: CreateNamedPipe failed (%lu)", GetLastError()); Sleep(1000); continue; }
+            Log("pipe ready: %s (waiting for the game)", FFXRTX_PIPE); ready = true;
+            BOOL ok = ConnectNamedPipe(h, nullptr) ? TRUE : (GetLastError() == ERROR_PIPE_CONNECTED);
+            if (ok) {
+                Push({REC_INT_CONNECTED, {}});
+                for (;;) {
+                    uint32_t hd[2];
+                    if (!ReadAll(h, hd, 8)) break;
+                    if (hd[1] > (1u << 30)) { Log("pipe: bad record size %u (type %u)", hd[1], hd[0]); break; }
+                    Rec r; r.type = hd[0]; r.data.resize(hd[1]);
+                    if (hd[1] && !ReadAll(h, r.data.data(), hd[1])) break;
+                    bytes += 8 + hd[1];
+                    Push(std::move(r));
+                }
+                Push({REC_INT_DISCONNECTED, {}});
+            }
+            DisconnectNamedPipe(h); CloseHandle(h);
+        }
+    }
+};
+
+// ------------------------------------------------------------------ window
+static bool g_quit = false;
+static BOOL WINAPI ConsoleCtrl(DWORD) { g_quit = true; return TRUE; }   // Ctrl+C / console close / taskkill: shut Remix down cleanly
+static bool g_fullscreen = false, g_topmost = false, g_noActivate = false;   // --fullscreen: borderless over the whole primary monitor;
+// --topmost; --noactivate: clicks never take the focus, so keys / pad keep going to the game behind (play from the Remix view)
+// --play (windowed play): the Remix window is the picture, the game window sits hidden behind it and keeps the keyboard.
+//   - activating the Remix window (click, Alt+Tab) hands the focus on to the game, so keys and pad reach it;
+//   - the Remix window is topmost only while the game (or itself) is the foreground window: click any other window
+//     (a terminal) and it drops behind that window like an ordinary one;
+//   - Esc does not close it (Esc is the game's pause key); the title bar's X does.
+static bool g_play = false, g_wantForward = false, g_moving = false, g_tuck = false;
+static DWORD g_gamePid = 0; static HWND g_gameHwnd = nullptr;
+static BOOL CALLBACK FindGameWnd(HWND h, LPARAM lp) {
+    DWORD pid = 0; GetWindowThreadProcessId(h, &pid);
+    if (pid != g_gamePid || !IsWindowVisible(h) || GetWindow(h, GW_OWNER)) return TRUE;
+    RECT r{}; GetWindowRect(h, &r); RECT b{}; HWND* best = (HWND*)lp; if (*best) GetWindowRect(*best, &b);
+    if (!*best || (r.right - r.left) * (r.bottom - r.top) > (b.right - b.left) * (b.bottom - b.top)) *best = h;
+    return TRUE;
+}
+static void PlayTick(HWND host) {
+    if (!g_play) return;
+    static double last = 0; double now = Now(); if (now - last < 0.05) return; last = now;
+    static int state = -1;
+    if (g_gamePid && (!g_gameHwnd || !IsWindow(g_gameHwnd))) {
+        g_gameHwnd = nullptr; EnumWindows(FindGameWnd, (LPARAM)&g_gameHwnd);
+        if (g_gameHwnd) { g_tuck = true; g_wantForward = true; state = -1; Log("play: game window %p", (void*)g_gameHwnd); }
+    }
+    if (!g_gamePid) g_gameHwnd = nullptr;
+    if (!g_gameHwnd) return;
+    if (g_tuck && !g_moving) {   // the game window goes behind the picture
+        RECT r{}; GetWindowRect(host, &r);
+        SetWindowPos(g_gameHwnd, nullptr, r.left + 60, r.top + 60, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); g_tuck = false;
+    }
+    HWND fg = GetForegroundWindow();
+    if (g_wantForward && !g_moving && !(GetAsyncKeyState(VK_LBUTTON) & 0x8000)) {
+        if (fg == host) { SetForegroundWindow(g_gameHwnd); fg = GetForegroundWindow(); }
+        g_wantForward = false;
+    }
+    int top = fg == g_gameHwnd || fg == host;
+    if (top != state) {
+        state = top;
+        if (top) SetWindowPos(host, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        else {
+            SetWindowPos(host, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            if (fg) SetWindowPos(host, fg, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);   // just behind the window in use
+        }
+    }
+}
+static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_CLOSE || m == WM_DESTROY) { g_quit = true; return 0; }
+    if (g_play) {
+        if (m == WM_ACTIVATE && LOWORD(w) != WA_INACTIVE) g_wantForward = true;
+        if (m == WM_ENTERSIZEMOVE) g_moving = true;
+        if (m == WM_EXITSIZEMOVE) { g_moving = false; g_wantForward = true; g_tuck = true; }
+    }
+    if (m == WM_KEYDOWN && w == VK_ESCAPE && !g_play) { g_quit = true; return 0; }   // Esc closes (fullscreen has no title bar)
+    if (m == WM_MOUSEACTIVATE && g_noActivate) return MA_NOACTIVATE;
+    return DefWindowProcW(h, m, w, l);
+}
+static HWND MakeWindow(int w, int h) {
+    WNDCLASSW wc{}; wc.lpfnWndProc = WndProc; wc.hInstance = GetModuleHandleW(nullptr); wc.lpszClassName = L"ffxhost"; wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    RegisterClassW(&wc);
+    if (g_fullscreen) {   // physical pixels (the process is per-monitor DPI aware): 3840 x 2160 on a 4K screen at 225 %
+        MONITORINFO mi{sizeof(mi)}; GetMonitorInfoW(MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY), &mi);
+        const RECT& m = mi.rcMonitor;
+        return CreateWindowExW((g_topmost ? WS_EX_TOPMOST : 0) | (g_noActivate ? WS_EX_NOACTIVATE : 0), L"ffxhost", L"FFX - RTX Remix (ffxhost)", WS_POPUP | WS_VISIBLE, m.left, m.top,
+                               m.right - m.left, m.bottom - m.top, nullptr, nullptr, wc.hInstance, nullptr);
+    }
+    RECT r{0, 0, w, h}; AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+    HWND hw = CreateWindowW(L"ffxhost", L"FFX - RTX Remix (ffxhost)", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 40, 40, r.right - r.left, r.bottom - r.top,
+                            nullptr, nullptr, wc.hInstance, nullptr);
+    return hw;
+}
+static void Pump() { MSG msg; while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); } }
+
+// ------------------------------------------------------------------ main
+static std::wstring Widen(const std::string& s) { return std::wstring(s.begin(), s.end()); }
+static std::string Narrow(const std::wstring& s) { std::string o; for (wchar_t c : s) o += (char)c; return o; }
+
+int main(int argc, char** argv) {
+    QueryPerformanceFrequency(&g_qpf); QueryPerformanceCounter(&g_t0);
+    DisableProcessWindowsGhosting();   // 11 Dec 2026: a click on the windowed picture got it marked Not Responding (white ghost window over it for good)
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    std::string capPath, runtime; double seconds = -1; int shotFrame = 0; bool live = false; int winW = 0, winH = 0;
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "--capture" && i + 1 < argc) capPath = argv[++i];
+        else if (a == "--live") live = true;
+        else if (a == "--window" && i + 1 < argc) sscanf(argv[++i], "%dx%d", &winW, &winH);   // e.g. 1920x1080
+        else if (a == "--fullscreen") g_fullscreen = true;
+        else if (a == "--topmost") g_topmost = true;
+        else if (a == "--noactivate") g_noActivate = true;
+        else if (a == "--play") g_play = true;
+        else if (a == "--no-water") g_water = false;
+        else if (a == "--water-color" && i + 3 < argc) { for (int j = 0; j < 3; j++) g_waterColor[j] = (float)atof(argv[++i]); }
+        else if (a == "--water-dist" && i + 1 < argc) g_waterDist = (float)atof(argv[++i]);
+        else if (a == "--water-ior" && i + 1 < argc) g_waterIor = (float)atof(argv[++i]);
+        else if (a == "--water-flip" && i + 1 < argc) g_waterFlip = atoi(argv[++i]);
+        else if (a == "--water-ripple" && i + 1 < argc) g_waterRipple = (float)atof(argv[++i]);
+        else if (a == "--no-water-scroll") g_waterScroll = false;
+        else if (a == "--fog" && i + 1 < argc) g_fog = atoi(argv[++i]);
+        else if (a == "--fog-strength" && i + 1 < argc) g_fogStrength = (float)atof(argv[++i]);
+        else if (a == "--fog-gain" && i + 1 < argc) g_fogGain = (float)atof(argv[++i]);
+        else if (a == "--fog-max" && i + 1 < argc) g_fogMaxDist = (float)atof(argv[++i]);
+        else if (a == "--seconds" && i + 1 < argc) seconds = atof(argv[++i]);
+        else if (a == "--shot-frame" && i + 1 < argc) shotFrame = atoi(argv[++i]);
+        else if (a == "--runtime" && i + 1 < argc) runtime = argv[++i];
+        else if (a == "--no-vertex-color") g_vertexColor = false;
+        else if (a == "--vc" && i + 1 < argc) { std::string m = argv[++i]; g_vcMode = m == "baked" ? 2 : m == "residual" ? 3 : m == "off" ? 0 : 1; if (!g_vcMode) g_vertexColor = false; }
+        else if (a == "--vc-alpha2x") g_vcAlpha2x = true;
+        else if (a == "--chr-albedo" && i + 1 < argc) g_chrAlbedo = (float)atof(argv[++i]);
+        else if (a == "--chr-op" && i + 1 < argc) g_chrOp = atoi(argv[++i]);
+        else if (a == "--hide-seq" && i + 1 < argc) { std::string v = argv[++i]; size_t q = 0; while (q < v.size()) { g_hideSeq.insert((uint32_t)atoi(v.c_str() + q)); q = v.find(',', q); if (q == std::string::npos) break; q++; } }
+        else if (a == "--env-op" && i + 1 < argc) g_envOp = atoi(argv[++i]);
+        else if (a == "--no-vc-lights") g_vcLights = false;
+        else if (a == "--vc-lights") g_vcLights = true;
+        else if (a == "--no-fx-bake") g_fxBake = false;
+        else if (a == "--fx-bake-n" && i + 1 < argc) g_fxBakeN = atoi(argv[++i]);
+        else if (a == "--fx-bake-texels" && i + 1 < argc) g_fxBakeTexels = atoi(argv[++i]);
+        else if (a == "--fx-bake-notex") g_fxBakeTex = false;
+        else if (a == "--fx-bake-bg" && i + 1 < argc) g_fxBakeBg = (float)atof(argv[++i]);
+        else if (a == "--fx-bake-bg-near" && i + 1 < argc) g_fxBakeBgNear = (float)atof(argv[++i]);
+        else if (a == "--fx-bake-bg-rgb" && i + 3 < argc) for (int k = 0; k < 3; k++) g_fxBakeBgRgb[k] = (float)atof(argv[++i]);
+        else if (a == "--fx-bake-far" && i + 1 < argc) g_fxBakeFar = (float)atof(argv[++i]);
+        else if (a == "--fx-bake-clip" && i + 1 < argc) g_fxBakeClip = (float)atof(argv[++i]);
+        else if (a == "--fx-bake-sheet-tris" && i + 1 < argc) g_fxBakeSheetTris = atoi(argv[++i]);
+        else if (a == "--fx-bake-far-tris" && i + 1 < argc) g_fxBakeFarTris = atoi(argv[++i]);
+        else if (a == "--fx-bake-sheet-texels" && i + 1 < argc) g_fxBakeSheetTexels = std::max(1, atoi(argv[++i]));
+        else if (a == "--fx-bake-tris" && i + 1 < argc) g_fxBakeTris = atoi(argv[++i]);
+        else if (a == "--fx-bake-gain" && i + 1 < argc) g_fxBakeGain = (float)atof(argv[++i]);
+        else if (a == "--fx-bake-gamma" && i + 1 < argc) g_fxBakeGamma = (float)atof(argv[++i]);
+        else if (a == "--vc-light-units" && i + 1 < argc) g_vcLightUnits = (float)atof(argv[++i]);
+        else if (a == "--vc-const" && i + 1 < argc) g_vcConst = (float)atof(argv[++i]);
+        else if (a == "--roughness" && i + 1 < argc) g_roughness = (float)atof(argv[++i]);
+        else if (a == "--tex-mips" && i + 1 < argc) g_texMips = std::max(1, atoi(argv[++i]));
+        else if (a == "--chr-tex" && i + 1 < argc) g_chrTex = (float)atof(argv[++i]);
+        else if (a == "--light-scale" && i + 1 < argc) g_lightScale = (float)atof(argv[++i]);
+        else if (a == "--vc-gamma" && i + 1 < argc) g_vcGamma = (float)atof(argv[++i]);
+        else if (a == "--vc-fit-lum") g_vcFitLum = true;
+        else if (a == "--vc-fit-rgb") g_vcFitLum = false;
+        else if (a == "--vc-fit-lum") g_vcFitLum = true;
+        else if (a == "--vc-fit" && i + 9 < argc) { float* d[3] = {g_vcFitL, g_vcFitA, g_vcFitK}; for (int j = 0; j < 9; j++) d[j / 3][j % 3] = (float)atof(argv[++i]); }
+        else if (a == "--sky-camera") g_skyCamera = true;
+        else if (a == "--no-sky-bake") g_skyBake = false;
+        else if (a == "--no-sky-dome") g_skyDome = false;
+        else if (a == "--sky-dome-gain" && i + 1 < argc) g_skyDomeGain = (float)atof(argv[++i]);
+        else if (a == "--chr-ambient" && i + 1 < argc) g_chrAmbient = (float)atof(argv[++i]);
+        else if (a == "--sky-bake-gain" && i + 1 < argc) g_skyBakeGain = (float)atof(argv[++i]);
+        else if (a == "--sky-bake-w" && i + 1 < argc) g_skyBakeW = (uint32_t)atoi(argv[++i]);
+        else if (a == "--sky-emissive" && i + 1 < argc) g_skyEmissive = (float)atof(argv[++i]);
+        else if (a == "--no-sky-layers") g_skyLayers = false;
+        else if (a == "--sky-layers") g_skyLayers = true;
+        else if (a == "--no-sky-layer-bake") g_skyLayerBake = false;
+        else if (a == "--fx-bake-uv-stack") g_fxBakeScreen = false;
+        else if (a == "--fx-probe" && i + 1 < argc) { if (sscanf(argv[++i], "%d,%d,%f,%d", &g_fxProbeL, &g_fxProbeA, &g_fxProbeD, &g_fxProbeFlip) < 1) g_fxProbeL = -1; }
+        else if (a == "--fx-probe-cols" && i + 1 < argc) { unsigned x[3] = {0, 0, 0}; sscanf(argv[++i], "%x,%x,%x", &x[0], &x[1], &x[2]); for (int k = 0; k < 3; k++) g_fxProbeCol[k] = x[k] | 0x1000000u; }
+        else if (a == "--no-fx-hue-lum") g_fxHueLum = false;
+        else if (a == "--fx-mask-linear") g_fxMaskLinear = true;
+        else if (a == "--fx-mask-one-mip") g_fxMaskOneMip = true;
+        else if (a == "--fx-bake-alpha-max" && i + 1 < argc) g_fxBakeAlphaMax = (float)atof(argv[++i]);
+        else if (a == "--fx-category" && i + 1 < argc) g_fxCategory = (uint32_t)strtoul(argv[++i], nullptr, 0);
+        else if (a == "--fx-bake-debug" && i + 1 < argc) g_fxBakeDebug = (uint32_t)atoi(argv[++i]);
+        else if (a == "--sky-layer-bake") g_skyLayerBake = true;
+        else if (a == "--no-effects") g_effects = false;
+        else if (a == "--fx-clamp") g_fxHue = false;
+        else if (a == "--no-fx-tint") g_fxTint = false;
+        else if (a == "--fx-debug-color" && i + 3 < argc) for (int j = 0; j < 3; j++) g_fxDebugColor[j] = (float)atof(argv[++i]);
+        else if (a == "--glow-sheets") g_glowSheets = true;
+        else if (a == "--no-glow-sheets") g_glowSheets = false;
+        else if (a == "--no-fog-banks") g_fogBanks = false;
+        else if (a == "--no-sky-fog") g_skyFog = false;
+        else if (a == "--sky-fog") g_skyFog = true;
+        else if (a == "--fog-look" && i + 1 < argc) g_fogLook = atoi(argv[++i]);
+        else if (a == "--sky-fog-reach" && i + 1 < argc) g_skyFogReach = (float)atof(argv[++i]);
+        else if (a == "--sky-fog-height" && i + 1 < argc) g_skyFogHeight = (float)atof(argv[++i]);
+        else if (a == "--fog-match" && i + 1 < argc) g_fogMatch = (float)atof(argv[++i]);
+        else if (a == "--fog-bank-gain" && i + 1 < argc) g_fogBankGain = (float)atof(argv[++i]);
+        else if (a == "--fx-bg" && i + 1 < argc) g_fxBg = (float)atof(argv[++i]);
+        else if (a == "--no-ui") g_ui = false;
+        else if (a == "--lights-always") g_lightsAlways = true;
+        else if (a == "--no-keeper") g_keeper = false;
+        else if (a == "--no-ui-layer") g_uiLayerHost = false;
+        else if (a == "--ui-alpha" && i + 1 < argc) g_uiAlphaMode = atoi(argv[++i]);
+        else if (a == "--ui-alpha-gamma" && i + 1 < argc) g_uiAlphaGamma = (float)atof(argv[++i]);
+        else if (a == "--test-ui" && i + 1 < argc) g_testUi = argv[++i];
+        else if (a == "--test-black" && i + 1 < argc) sscanf(argv[++i], "%d,%d,%d", &g_testBlackP, &g_testBlackN, &g_testBlackNoCam);
+        else if (a == "--test-churn" && i + 1 < argc) g_testChurn = atoi(argv[++i]);
+        else if (a == "--ui-kinds" && i + 1 < argc) g_uiKinds = atoi(argv[++i]);
+        else if (a == "--ui-distance" && i + 1 < argc) g_uiDistance = (float)atof(argv[++i]);
+        else if (a == "--ui-intensity" && i + 1 < argc) g_uiIntensity = (float)atof(argv[++i]);
+        else if (a == "--ui-mode" && i + 1 < argc) g_uiMode = atoi(argv[++i]);
+        else if (a == "--fx-intensity" && i + 1 < argc) g_fxIntensity = (float)atof(argv[++i]);
+        else if (a == "--fx-mode" && i + 1 < argc) g_fxMode = atoi(argv[++i]);
+        else if (a == "--fx-albedo" && i + 1 < argc) g_fxAlbedo = (float)atof(argv[++i]);
+        else if (a == "--fx-alpha1x") g_fxAlpha2x = false;
+        else if (a == "--fx-alpha-gamma" && i + 1 < argc) g_fxAlphaGamma = (float)atof(argv[++i]);
+    }
+    if (seconds < 0) seconds = live ? 0 : 40;   // 0 = until the window is closed
+    SetConsoleCtrlHandler(ConsoleCtrl, TRUE);
+    wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring runDir = exe; runDir = runDir.substr(0, runDir.find_last_of(L'\\'));
+    SetCurrentDirectoryW(runDir.c_str());
+    g_log = _wfopen((runDir + (live ? L"\\ffxhost-live.log" : L"\\ffxhost.log")).c_str(), L"w");
+    if (runtime.empty()) runtime = Narrow(runDir) + "\\..\\remix\\runtime-1.6.1";
+    Log("ffxhost: run dir %s, runtime %s, mode %s, seconds %.0f, shot frame %d", Narrow(runDir).c_str(), runtime.c_str(),
+        live ? "live" : capPath.c_str(), seconds, shotFrame);
+
+    Scene sc; sc.live = live;
+    std::vector<Draw> capDraws;
+    PipeReader pipe;
+    if (live) {
+        std::thread([&pipe] { pipe.Run(); }).detach();   // the pipe exists before Remix starts: the game can connect right away
+        while (!pipe.ready) Sleep(5);
+    } else {
+        if (capPath.empty() || !LoadCapture(capPath.c_str(), sc, capDraws)) { Log("cannot load capture '%s'", capPath.c_str()); return 1; }
+        Log("capture frame %u %ux%u: %zu draws, %zu shaders, %zu layouts, %zu buffers, %zu textures", sc.frame, sc.bbw, sc.bbh, capDraws.size(),
+            sc.shaders.size(), sc.layouts.size(), sc.bufs.size(), sc.texs.size());
+    }
+
+    // environment for the runtime, before it loads
+    SetEnvironmentVariableW(L"DXVK_TEXTURES_NEVER_DOWNGRADE", L"True");
+    if (shotFrame > 0) SetEnvironmentVariableW(L"DXVK_DUMP_SCREENSHOT_FRAME", std::to_wstring(shotFrame).c_str());
+
+    HWND hwnd = MakeWindow(winW > 0 ? winW : sc.bbw, winH > 0 ? winH : sc.bbh);
+    Pump();
+
+    remixapi_Interface rx{}; remixapi_HMODULE rdll = nullptr;
+    {   // the shim (d3d9.dll) loads d3d9_x64.dll with a plain LoadLibrary: its dependencies must be findable
+        wchar_t full[MAX_PATH]; GetFullPathNameW(Widen(runtime).c_str(), MAX_PATH, full, nullptr); runtime = Narrow(full);
+        SetDllDirectoryW(full);
+    }
+    std::wstring dllPath = Widen(runtime) + L"\\d3d9.dll";
+    remixapi_ErrorCode st = remixapi_lib_loadRemixDllAndInitialize(dllPath.c_str(), &rx, &rdll);
+    Log("remixapi_lib_loadRemixDllAndInitialize -> %d", (int)st);
+    if (st != REMIXAPI_ERROR_CODE_SUCCESS) return 2;
+    remixapi_StartupInfo si{}; si.sType = REMIXAPI_STRUCT_TYPE_STARTUP_INFO; si.hwnd = hwnd; si.disableSrgbConversionForOutput = 0;
+    si.forceNoVkSwapchain = 0; si.editorModeEnabled = 0; si.combineGuiInFinalColor = 1;
+    UiLayer uiLayer;
+    if (g_uiLayerHost && rx.dxvk_RegisterD3D9Device) {
+        // As remixapi_Startup, but the D3D9 object comes from the runtime's ordinary Direct3DCreate9Ex, like a game's:
+        // remixapi_dxvk_CreateD3D9 turns draw call conversion off, and then D3D9 draws are rasterized BEFORE Remix puts
+        // the path-traced image into the backbuffer (at Present), which overwrites them. With conversion on, the layer's
+        // orthographic quad counts as UI: Remix injects the path-traced image at that draw and rasterizes it on top.
+        typedef HRESULT(WINAPI* PFN_Create9Ex)(UINT, IDirect3D9Ex**);
+        HMODULE rt = GetModuleHandleW(L"d3d9_x64.dll"); if (!rt) rt = (HMODULE)rdll;
+        PFN_Create9Ex create = rt ? (PFN_Create9Ex)GetProcAddress(rt, "Direct3DCreate9Ex") : nullptr;
+        IDirect3D9Ex* d3d9 = nullptr;
+        HRESULT hc = create ? create(D3D_SDK_VERSION, &d3d9) : E_FAIL;
+        Log("Direct3DCreate9Ex (%s) -> %08lx", rt == (HMODULE)rdll ? "d3d9.dll" : "d3d9_x64.dll", hc);
+        if (FAILED(hc) || !d3d9) return 3;
+        RECT rc{}; GetClientRect(hwnd, &rc);
+        D3DPRESENT_PARAMETERS pp{};
+        pp.BackBufferWidth = (UINT)std::max(0L, rc.right); pp.BackBufferHeight = (UINT)std::max(0L, rc.bottom); pp.BackBufferFormat = D3DFMT_UNKNOWN;
+        pp.SwapEffect = D3DSWAPEFFECT_DISCARD; pp.hDeviceWindow = hwnd; pp.Windowed = TRUE;
+        HRESULT hr = d3d9->CreateDeviceEx(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, hwnd, D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, nullptr, &uiLayer.dev);
+        Log("CreateDeviceEx %ux%u -> %08lx", pp.BackBufferWidth, pp.BackBufferHeight, hr);
+        if (FAILED(hr) || !uiLayer.dev) return 3;
+        st = rx.dxvk_RegisterD3D9Device(uiLayer.dev);
+        Log("dxvk_RegisterD3D9Device -> %d", (int)st);
+    } else {
+        st = rx.Startup(&si);
+        Log("Startup -> %d", (int)st);
+    }
+    if (st != REMIXAPI_ERROR_CODE_SUCCESS) return 3;
+    if (!g_testUi.empty()) Log("test-ui %s: %s", g_testUi.c_str(), uiLayer.LoadFile(g_testUi.c_str()) ? "loaded" : "FAILED");
+
+    Renderer rd(rx, sc, runDir);
+    Lights lights(rx, runDir + L"\\lights.ini");
+    lights.Poll(Now());   // before the first BuildFrame: the residual uses the sphere lights
+    Fade fade(rx, runDir + L"\\rtx.conf");
+    {   // emissive gains are defined at exposure bias -1.4 (the game's display brightness of sky, effects, overlay); keep them there
+        float k = exp2f(-1.4f - fade.base);   // when rtx.conf moves the exposure (lit surfaces follow it, emission must not)
+        g_fxBakeGain *= k; g_skyBakeGain *= k; g_skyEmissive *= k; g_fxIntensity *= k; g_uiIntensity *= k;
+        Log("exposure bias %.2f: emissive gains x %.3f (defined at -1.4)", fade.base, k);
+    }
+    float readyFadeK = 1, readyFadeC[3] = {};
+    remixapi_PresentInfo pi{}; pi.sType = REMIXAPI_STRUCT_TYPE_PRESENT_INFO;
+    int errs = 0, frame = 0;
+    double tStart = Now();
+
+    if (!live) {
+        rd.BuildFrame(capDraws);
+        Log("meshes: %zu instances (%d static, %d skinned, %d skipped), skinned triangles %zu; materials %d (%d failed), dds %d (%d failed)",
+            rd.insts.size(), rd.lastStatic, rd.lastSkinned, rd.lastSkip, rd.lastTris, rd.nMat, rd.nMatFail, rd.nDds, rd.nDdsFail);
+        Log("sky instances %d, alpha-tested %d; world bounds without sky: (%.1f %.1f %.1f) .. (%.1f %.1f %.1f)", rd.lastSky, rd.lastAlpha,
+            rd.bmin[0], rd.bmin[1], rd.bmin[2], rd.bmax[0], rd.bmax[1], rd.bmax[2]);
+        for (auto& r : rd.skipReasons) Log("   skipped: %s x%d", r.first.c_str(), r.second);
+        const auto& c = rd.cam;
+        if (rd.haveCam) Log("camera: pos (%.2f %.2f %.2f) fwd (%.3f %.3f %.3f) up (%.3f %.3f %.3f) fovY %.1f aspect %.3f near %.2f far %.0f",
+                            c.position.x, c.position.y, c.position.z, c.forward.x, c.forward.y, c.forward.z, c.up.x, c.up.y, c.up.z, c.fovYInDegrees, c.aspect, c.nearPlane, c.farPlane);
+        while (!g_quit && (seconds <= 0 || Now() - tStart < seconds)) {
+            Pump(); PlayTick(hwnd);
+            int ph = g_testBlackP > 0 ? frame % g_testBlackP - (g_testBlackP - g_testBlackN) : -1;   // >= 0: index within the black stretch
+            bool tBlack = ph >= 0, tNoCam = tBlack && ph < g_testBlackNoCam;
+            if (tBlack && ph == 0) Log("test-black: frame %d, %d camera-only frames (%d without a camera), keeper %d", frame, g_testBlackN, g_testBlackNoCam, (int)g_keeper);
+            if (g_testChurn > 0) {   // live-like mesh lifetimes
+                static bool wasBlack = false; static const std::vector<Draw> noDraws;
+                if (tBlack && !wasBlack) { rd.BuildFrame(noDraws); rd.OverlayCamera(); }   // the game frame without a scene
+                else if (!tBlack && (wasBlack || frame % g_testChurn == 0)) rd.BuildFrame(capDraws);
+                wasBlack = tBlack;
+            }
+            lights.Poll(Now()); lights.UpdateChr(rd.haveChr ? rd.chrSet : nullptr); if (!rd.uiOnly && !tBlack) lights.Draw();
+            if (!tNoCam) errs += rd.Submit(tBlack);
+            if (!tNoCam && !tBlack && rd.haveCam && !rd.placeholder && !rd.uiOnly) uiLayer.FogDraw(rx, rd.cam, rd.fog, rd.skyNear);
+            if (!tNoCam) uiLayer.Draw(hwnd);
+            remixapi_ErrorCode e = rx.Present(&pi);
+            if (g_testChurn > 0) rd.AfterPresent();
+            if (e != REMIXAPI_ERROR_CODE_SUCCESS) { errs++; if (errs < 5) Log("Present -> %d", (int)e); }
+            frame++;
+            if (frame == 1 || frame % 600 == 0) Log("frame %d (%.1f s), errors %d", frame, Now() - tStart, errs);
+        }
+    } else {
+        std::deque<Rec> recs, backlog;
+        std::vector<Draw> pending, ready;
+        bool haveReady = false, connected = false;
+        uint32_t gameFrame = 0;
+        uint64_t framesIn = 0, framesShown = 0, framesDropped = 0, badRecs = 0;
+        double lastStat = Now(), buildMs = 0;
+        while (!g_quit && (seconds <= 0 || Now() - tStart < seconds)) {
+            Pump(); PlayTick(hwnd);
+            // Apply records only up to the newest complete frame, then build it: records after its FRAME_END belong to
+            // the next frame (the cloth ring is rewritten at the same offsets every frame).
+            pipe.Take(recs);
+            for (Rec& r : recs) backlog.push_back(std::move(r));
+            recs.clear();
+            size_t cut = 0;
+            for (size_t i = 0; i < backlog.size(); i++)
+                if (backlog[i].type == REC_FRAME_END || backlog[i].type == REC_INT_DISCONNECTED || backlog[i].type == REC_INT_CONNECTED) cut = i + 1;
+            for (size_t i = 0; i < cut; i++) { recs.push_back(std::move(backlog.front())); backlog.pop_front(); }
+            for (Rec& r : recs) {
+                switch (r.type) {
+                case REC_INT_CONNECTED: Log("game connected"); connected = true; break;
+                case REC_INT_DISCONNECTED:
+                    Log("game disconnected after %llu frames: resetting", framesIn); connected = false; g_gamePid = 0;
+                    rd.Reset(); sc.Clear(); pending.clear(); ready.clear(); haveReady = false; fade.Restore(); g_uiFromGame = false; uiLayer.Reset(); break;
+                case REC_HELLO:
+                    if (r.data.size() >= 8) {
+                        g_uiFromGame = U32(r.data.data()) >= 4 && uiLayer.dev;
+                        g_gamePid = U32(r.data.data() + 4);
+                        if (r.data.size() >= 16 && U32(r.data.data() + 8) && U32(r.data.data() + 12)) { sc.bbw = U32(r.data.data() + 8); sc.bbh = U32(r.data.data() + 12); }
+                        else { sc.bbw = 1280; sc.bbh = 720; }   // an older hook: the game's default window
+                        Log("hello: the game's picture is %ux%u", sc.bbw, sc.bbh);
+                        Log("hello: stream version %u, game pid %u; 2D layer from the game: %s", U32(r.data.data()), U32(r.data.data() + 4), g_uiFromGame ? "yes" : "no");
+                    }
+                    break;
+                case REC_UI: if (g_uiFromGame) uiLayer.OnRec(r.data.data(), (uint32_t)r.data.size()); break;
+                case REC_DRAW: { Draw d; if (Scene::ParseDraw(r.data.data(), (uint32_t)r.data.size(), d)) pending.push_back(std::move(d)); else badRecs++; break; }
+                case REC_FRAME_END:
+                    if (haveReady) framesDropped++;
+                    ready.swap(pending); pending.clear(); haveReady = true; framesIn++;
+                    if (r.data.size() >= 4) gameFrame = U32(r.data.data());
+                    readyFadeK = 1; readyFadeC[0] = readyFadeC[1] = readyFadeC[2] = 0;
+                    if (r.data.size() >= 24) { memcpy(&readyFadeK, r.data.data() + 8, 4); memcpy(readyFadeC, r.data.data() + 12, 12); }
+                    break;
+                default: if (!sc.Apply(r.type, r.data.data(), (uint32_t)r.data.size())) badRecs++; break;
+                }
+            }
+            recs.clear();
+            if (haveReady) {
+                double t0 = Now();
+                rd.BuildFrame(ready);
+                if (g_uiFromGame && !rd.haveCam) rd.OverlayCamera();   // a 2D-only game frame: black scene under the layer
+                buildMs = (Now() - t0) * 1000.0;
+                fade.Apply(rd.placeholder ? 0.0f : readyFadeK, readyFadeC, gameFrame);
+                haveReady = false; framesShown++;
+            }
+            bool black = fade.Black();   // fully faded out: exposure alone leaves a faint image
+            lights.Poll(Now()); lights.UpdateChr(rd.haveChr ? rd.chrSet : nullptr); if (g_lightsAlways || (!black && !rd.uiOnly)) lights.Draw();   // scene lights only with a 3D pass
+            errs += rd.Submit(black);
+            if (!black && rd.haveCam && !rd.placeholder && !rd.uiOnly) uiLayer.FogDraw(rx, rd.cam, rd.fog, rd.skyNear);
+            if (g_uiFromGame && rd.haveCam) uiLayer.Draw(hwnd);
+            remixapi_ErrorCode e = rx.Present(&pi);
+            if (e != REMIXAPI_ERROR_CODE_SUCCESS) { errs++; if (errs < 5) Log("Present -> %d", (int)e); }
+            rd.AfterPresent();
+            frame++;
+            if (Now() - lastStat >= 5.0) {
+                lastStat = Now();
+                std::string skips; for (auto& s : rd.skipReasons) { skips += s.first + " x" + std::to_string(s.second) + ", "; }
+                Log("live: %s game frame %u; in %llu shown %llu dropped %llu; remix frames %d; last: %zu inst (%d static, %d skinned, %d sky, %d fx, %d skipped) build %.1f ms (fx bake %.1f ms, %zu verts); "
+                    "cache %zu meshes, %zu materials, %d dds; pipe %llu MB (bufs %llu MB, tex %llu MB, patches %llu / %llu KB); bad %llu; errors %d; ui layer: %llu recs, %llu uploads, %llu draws, %llu bad, %d errors; skips: %s",
+                    connected ? "connected" : "waiting", gameFrame, framesIn, framesShown, framesDropped, frame, rd.insts.size(), rd.lastStatic, rd.lastSkinned, rd.lastSky, rd.lastFx,
+                    rd.lastSkip, buildMs, rd.bakeMs, rd.bakeVerts, rd.cache.size(), rd.mats.size(), rd.nDds, pipe.bytes.load() >> 20, sc.bufBytes >> 20, sc.texBytes >> 20, sc.patches,
+                    sc.patchBytes >> 10, badRecs, errs, uiLayer.recs, uiLayer.uploads, uiLayer.draws, uiLayer.bad, uiLayer.errs, skips.c_str());
+            }
+        }
+    }
+    Log("done: %d frames in %.1f s, %d errors; shutting down", frame, Now() - tStart, errs);
+    lights.Clear();
+    fade.Restore();
+    uiLayer.Release();
+    rx.Shutdown();
+    Log("shutdown complete");
+    if (g_log) fclose(g_log);
+    ExitProcess(0);
+}

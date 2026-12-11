@@ -1,0 +1,29 @@
+# Allow-list: everything is ignored unless named below, so game assets, captures, caches, logs and binaries
+# cannot be committed by accident.
+/*
+!/.gitignore
+!/README.md
+!/REMIX-BUGS.md
+!/hook.ini
+!/hook-capture.ini
+
+!/docs/
+!/src/
+!/tools/
+tools/__pycache__/
+
+# The host's run folder: settings only (no binaries, logs, dumps or the converted texture cache)
+!/host/
+/host/*
+!/host/rtx.conf
+!/host/dxvk.conf
+!/host/lights.ini
+!/host/lights-intro.ini
+
+# Analysis outputs: summaries only (no extracted shaders, no archive listing)
+!/recon/
+/recon/*
+!/recon/exe_info.txt
+!/recon/vbf_summary.txt
+!/recon/shader_layouts.txt
+!/recon/vs_cbuffer_usage.txt
