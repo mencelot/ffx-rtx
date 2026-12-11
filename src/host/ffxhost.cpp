@@ -154,6 +154,7 @@ static bool g_keeper = true;
 // instances) and its exposure fade are off while a game sends the layer.
 static bool g_uiLayerHost = true;    // --no-ui-layer: start Remix without our own D3D9 device (no layer; old overlay emulation)
 static bool g_uiFromGame = false;    // the connected game sends REC_UI
+static bool g_blackUnder = true;     // --no-black-under: no opaque black quad on black game frames (UiLayer::Black)
 // The game's alpha channel is not coverage (its post passes write 187 / 255 into it and glyph quads overwrite each other's:
 // runs\ui-00750.rgba, 11 Dec 2026), so the default keys on black: the layer is the game's 2D picture over black, i.e.
 // premultiplied colour, and alpha = (max of r g b)^gamma. Bright text and panels are solid, black is see-through, dark
@@ -183,6 +184,13 @@ static float g_fxBg = -2.0f;        // --fx-bg B (-2 auto from the scene's fog c
 static bool g_glowSheets = true;    // --no-glow-sheets: skip the perspective vfxdefaultshader draws (the glitter / shimmer sheets over
                                     // the far ruins at 1820; baked, runs/tune-53: 1820 15.1 -> 13.5. Not the sun halo: replay-glow1.png)
 static bool g_effects = true;       // --no-effects: skip the additive effect draws (flames, sparkles)
+// Back-face culling as in the game (12 Dec 2026). The game culls one side of nearly every scene mesh, and its cutscene cameras
+// rely on it: in the "Anybody there?" close-up the camera sits 1 unit behind a back-facing wall of a ruin piece. Sent double
+// sided, that wall filled the picture (black). --cull 0: everything double sided (the old behaviour); 1: opaque meshes the
+// game culls are sent single sided, wound so that the side the game shows is Remix's front. Remix culls for primary rays
+// only (rtx.enableCullingInSecondaryRays is off), so shadows and bounce light still see both sides. --cull-flip reverses
+// the winding rule (diagnosis).
+static int g_cull = 1; static bool g_cullFlip = false;
 static bool g_skyLayers = false;    // --sky-layers: also draw the blended horizon/cloud layers of the sky (as emissive they show as a hard slab)
 // Water (phyrewatershader.fx: PS samples the scene copy "ColorBuffer" in t0 for refraction, two scrolling normal maps, a cube
 // map). Seen 11 Dec 2026 in the Submerged Ruins as a flat white glowing sheet: t0 is a render target (no texture file ->
@@ -873,7 +881,20 @@ struct Renderer {
     struct TexFile { std::wstring path; uint64_t hash = 0; };
     std::map<uint64_t, TexFile> ddsOf;                                   // texture id -> dds file
     std::map<std::pair<uint32_t, int>, remixapi_MaterialHandle> mats;    // (tex id, mode | alphaRef << 8)
-    struct Inst { remixapi_MeshHandle mesh; remixapi_Transform xf; uint32_t category; bool vertexColor, blend, effect, ui, skinned, fxBaked; int uiKind; };
+    struct Inst { remixapi_MeshHandle mesh; remixapi_Transform xf; uint32_t category; bool vertexColor, blend, effect, ui, skinned, fxBaked, oneSided; int uiKind; };
+    // g_cull: is this draw sent single sided, and must its triangles be rewound for it? The game shows the clockwise side
+    // (on screen) when it culls counter-clockwise ones: cull BACK (3) with clockwise fronts, or cull FRONT (2) with
+    // counter-clockwise fronts. Remix's front is the clockwise side.
+    // Skinned meshes stay double sided unless --cull 2: with the rule applied to them, part of Kimahri's mane went missing
+    // (capture 1350) although the game shows it, so their winding needs more than the draw's state (mirrored bones?).
+    static bool OneSided(const Draw& d, bool fx, bool blend, bool skinned, int mode, bool& rewind) {
+        rewind = false;
+        if (!g_cull || (skinned && g_cull < 2) || fx || blend || d.r.blendEnable || (mode & 0x800000) || (d.r.cull != 2 && d.r.cull != 3)) return false;
+        const bool shownCW = d.r.cull == 3 ? !d.r.frontCCW : d.r.frontCCW != 0;
+        rewind = shownCW == g_cullFlip;
+        return true;
+    }
+    static void Rewind(std::vector<uint32_t>& idx) { for (size_t t = 0; t + 2 < idx.size(); t += 3) std::swap(idx[t + 1], idx[t + 2]); }
     struct Cached { remixapi_MeshHandle mesh = nullptr; bool sky = false, fxBaked = false; std::vector<float> skyPts; remixapi_LightHandle dome = nullptr; };   // skyPts: world positions (fog stop)
     float skyNear = 1e30f;   // this frame: distance from the camera to the nearest sky vertex
     bool fxLastBaked = false;          // MakeFxMesh: the mesh it returned is baked (hue in the vertex colour)
@@ -1787,9 +1808,11 @@ struct Renderer {
             Inst in{}; in.vertexColor = m.vertexColor; in.blend = (m.mode & 1) != 0; in.effect = fx; lastFx += fx; in.skinned = m.skinned;
             float scl[3] = {1, 1, 1};
             if (!m.skinned) { ColumnScales(m.xf, scl); UnscaleXf(m.xf, scl); memcpy(m.scl, scl, sizeof(scl)); }
+            bool rewind = false; const bool oneSided = OneSided(d, fx, in.blend, m.skinned, m.mode, rewind);
             if (!m.skinned && !UsesDynamic(sc, d) && !((m.mode & 0x800000) && g_waterScroll)) {
                 uint64_t key = StaticKey(sc, d, m);
                 { int32_t q[3]; for (int c = 0; c < 3; c++) q[c] = (int32_t)lroundf(scl[c] * 1024.0f); key = Fnv(q, sizeof(q), key); }
+                if (rewind) { const uint8_t w = 1; key = Fnv(&w, 1, key); }
                 if (skyLayerKey && !fx && !d.r.blendEnable && PsHash(d) == 0xf4ee4b33991208dbULL) key = Fnv(&skyLayerKey, 8, key);   // dome bakes carry the layer
                 const uint64_t baseKey = key; const bool sky2 = !fx && !d.r.blendEnable && SkyKind(PsHash(d)) == 2;
                 if (sky2 && skyBase.count(baseKey)) key = SkyKey2(baseKey);
@@ -1803,6 +1826,7 @@ struct Renderer {
                     remixapi_MaterialHandle skyMat = (c.sky && !c.dome) ? BakeSky(d, verts, idx, m.tex, m.xf) : nullptr;
                     if (c.sky && !c.dome) { c.skyPts.reserve(verts.size() * 3); for (const auto& v : verts) for (int r = 0; r < 3; r++) c.skyPts.push_back(m.xf[r * 4] * v.position[0] + m.xf[r * 4 + 1] * v.position[1] + m.xf[r * 4 + 2] * v.position[2] + m.xf[r * 4 + 3]); }
                     if (fx) FxBackground(verts, m.xf);
+                    if (rewind && !c.sky) Rewind(idx);
                     c.mesh = c.dome ? nullptr : fx ? MakeFxMesh(key, verts, idx, m.tex) : MakeMesh(key, verts, idx, skyMat ? skyMat : MaterialFor(m.tex, m.mode | (c.sky ? 2 : 0), m.alphaRef));
                     c.fxBaked = fx && fxLastBaked;
                     it = cache.emplace(key, c).first;
@@ -1816,6 +1840,7 @@ struct Renderer {
                     skyNear = sqrtf(best); }
                 in.mesh = it->second.mesh; memcpy(in.xf.matrix, m.xf, 48); in.fxBaked = it->second.fxBaked;
                 in.category = (it->second.sky && g_skyCamera) ? REMIXAPI_INSTANCE_CATEGORY_BIT_SKY : 0;
+                in.oneSided = oneSided && !it->second.sky;
                 lastSky += it->second.sky; lastStatic++;
             } else {
                 if (const char* err = BuildVerts(sc, d, m, verts, idx)) { skipReasons[err]++; lastSkip++; continue; }
@@ -1832,6 +1857,8 @@ struct Renderer {
                     if (worst > 30) { stretchLogs++; Log("stretched skinned draw seq %u vs %u (cloth %d, bones %d): longest edge %.0f", d.r.seq, d.r.vsId, m.vs->cloth, m.vs->bonesSize / 64, worst); }
                 }
                 if (fx) FxBackground(verts, m.xf);
+                in.oneSided = oneSided && !(mode & 2);
+                if (in.oneSided && rewind) Rewind(idx);
                 remixapi_MeshHandle mh = fx ? MakeFxMesh(transientHash++, verts, idx, m.tex) : MakeMesh(transientHash++, verts, idx, MaterialFor(m.tex, mode | (m.skinned ? 0x100000 : 0), m.alphaRef));
                 in.fxBaked = fx && fxLastBaked;
                 if (!mh) { lastSkip++; continue; }
@@ -1980,7 +2007,7 @@ struct Renderer {
         if (domeNow && !hidden && rx.DrawLightInstance(domeNow) != REMIXAPI_ERROR_CODE_SUCCESS) errs++;
         for (auto& in : insts) {
             if (hidden && !in.ui) continue;   // black: only the overlay (credits on black)
-            remixapi_InstanceInfo ii{}; ii.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO; ii.categoryFlags = in.category | (in.effect ? g_fxCategory : 0); ii.mesh = in.mesh; ii.transform = in.xf; ii.doubleSided = 1;
+            remixapi_InstanceInfo ii{}; ii.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO; ii.categoryFlags = in.category | (in.effect ? g_fxCategory : 0); ii.mesh = in.mesh; ii.transform = in.xf; ii.doubleSided = in.oneSided ? 0 : 1;
             remixapi_InstanceInfoBlendEXT be{};
             if (in.effect) {   // additive effect: colour = tex x COLOR0 x 2, alpha = tex.a x COLOR0.a x 2, dst += colour x alpha
                 be.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_BLEND_EXT; be.alphaBlendEnabled = 1;
@@ -2195,10 +2222,29 @@ struct UiLayer {
         }
         tex->UnlockRect(0); uploads++; dirty = false;
     }
+    // A black game frame (no 3D pass, or fully faded out): the scene is not submitted, but what Remix then shows is a grey
+    // of about 0.06, not black (12 Dec 2026: boot, between the logo and the credits, the game's window black and ours grey;
+    // the same grey showed through every see-through part of the layer). An opaque black quad goes under the layer.
+    IDirect3DTexture9* blackTex = nullptr; uint64_t blacks = 0;
+    void Black(HWND hwnd) {
+        if (!dev) return;
+        if (!blackTex) {
+            if (FAILED(dev->CreateTexture(4, 4, 1, D3DUSAGE_DYNAMIC, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &blackTex, nullptr))) { blackTex = nullptr; errs++; return; }
+            D3DLOCKED_RECT lr{};
+            if (SUCCEEDED(blackTex->LockRect(0, &lr, nullptr, D3DLOCK_DISCARD)) && lr.pBits) {
+                for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) ((uint32_t*)((uint8_t*)lr.pBits + y * lr.Pitch))[x] = 0xFF000000u;
+                blackTex->UnlockRect(0);
+            }
+        }
+        Quad(hwnd, blackTex); blacks++;
+    }
     void Draw(HWND hwnd) {   // once per Remix frame, after the instances, before Present
         if (!dev || !have || empty || px.empty()) return;
         if (dirty || !tex) Upload();
         if (!tex) return;
+        Quad(hwnd, tex); draws++;
+    }
+    void Quad(HWND hwnd, IDirect3DTexture9* tex) {   // the texture over the whole window, premultiplied alpha
         RECT rc{}; GetClientRect(hwnd, &rc);
         float W = (float)std::max(1L, rc.right), H = (float)std::max(1L, rc.bottom);
         static const D3DMATRIX I = {{{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}}};
@@ -2225,7 +2271,6 @@ struct UiLayer {
         if (FAILED(dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, q, sizeof(V)))) errs++;
         dev->EndScene();
         dev->SetTexture(0, nullptr);
-        draws++;
     }
     // Distance fog: see FogFrom. One tiny triangle far below the scene, drawn through D3D9 with the fog state set.
     float fogLast[8] = {-1, -1, -1, -1, -1, -1, -1, -1}; int fogDraws = 0;
@@ -2277,7 +2322,7 @@ struct UiLayer {
         dev->SetTransform(D3DTS_VIEW, &I); dev->SetTransform(D3DTS_PROJECTION, &I);
         fogDraws++;
     }
-    void Release() { if (tex) { tex->Release(); tex = nullptr; } }
+    void Release() { if (tex) { tex->Release(); tex = nullptr; } if (blackTex) { blackTex->Release(); blackTex = nullptr; } }
 };
 
 enum : uint32_t { REC_INT_CONNECTED = 0x10000, REC_INT_DISCONNECTED = 0x10001 };
@@ -2481,6 +2526,8 @@ int main(int argc, char** argv) {
         else if (a == "--fx-bake-debug" && i + 1 < argc) g_fxBakeDebug = (uint32_t)atoi(argv[++i]);
         else if (a == "--sky-layer-bake") g_skyLayerBake = true;
         else if (a == "--no-effects") g_effects = false;
+        else if (a == "--cull" && i + 1 < argc) g_cull = atoi(argv[++i]);
+        else if (a == "--cull-flip") g_cullFlip = true;
         else if (a == "--fx-clamp") g_fxHue = false;
         else if (a == "--no-fx-tint") g_fxTint = false;
         else if (a == "--fx-debug-color" && i + 3 < argc) for (int j = 0; j < 3; j++) g_fxDebugColor[j] = (float)atof(argv[++i]);
@@ -2499,6 +2546,7 @@ int main(int argc, char** argv) {
         else if (a == "--lights-always") g_lightsAlways = true;
         else if (a == "--no-keeper") g_keeper = false;
         else if (a == "--no-ui-layer") g_uiLayerHost = false;
+        else if (a == "--no-black-under") g_blackUnder = false;
         else if (a == "--ui-alpha" && i + 1 < argc) g_uiAlphaMode = atoi(argv[++i]);
         else if (a == "--ui-alpha-gamma" && i + 1 < argc) g_uiAlphaGamma = (float)atof(argv[++i]);
         else if (a == "--test-ui" && i + 1 < argc) g_testUi = argv[++i];
@@ -2687,6 +2735,7 @@ int main(int argc, char** argv) {
             lights.Poll(Now()); lights.UpdateChr(rd.haveChr ? rd.chrSet : nullptr); if (g_lightsAlways || (!black && !rd.uiOnly)) lights.Draw();   // scene lights only with a 3D pass
             errs += rd.Submit(black);
             if (!black && rd.haveCam && !rd.placeholder && !rd.uiOnly) uiLayer.FogDraw(rx, rd.cam, rd.fog, rd.skyNear);
+            if (black && g_blackUnder && rd.haveCam) uiLayer.Black(hwnd);
             if (g_uiFromGame && rd.haveCam) uiLayer.Draw(hwnd);
             remixapi_ErrorCode e = rx.Present(&pi);
             if (e != REMIXAPI_ERROR_CODE_SUCCESS) { errs++; if (errs < 5) Log("Present -> %d", (int)e); }

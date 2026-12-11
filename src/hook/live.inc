@@ -40,7 +40,7 @@ static void LiveConnect() {
     g_pipe = CreateFileA(FFXRTX_PIPE, GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
     if (g_pipe == INVALID_HANDLE_VALUE) { Log("live: no host pipe %s (error %lu): start `ffxhost.exe --live` first; stream off", FFXRTX_PIPE, GetLastError()); return; }
     g_live = true;
-    g_uiOn = g_cfg.uiLayer;
+    g_uiOn = g_cfg.uiLayer || g_cfg.uiDual;
     LiveHello();
     Log("live: connected to %s", FFXRTX_PIPE);
 }

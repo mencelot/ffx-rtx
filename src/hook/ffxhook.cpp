@@ -63,6 +63,7 @@ struct Config {
     int liveDebugFrame = -1;            // log dynamic VB/IB Map/Unmap and the draws using them for this frame
     bool uiLayer = false;               // live: send the game's 2D layer (REC_UI) and leave its 3D draws out (ui.inc)
     bool uiKeep3D = false;              // ui layer diagnosis: keep the game's 3D draws
+    bool uiDual = false;                // compare runs: the game keeps its own picture, the 2D layer is drawn a second time into a private target (ui.inc)
     int uiDumpEvery = 0;                // write runs\ui-NNNNN.rgba every N frames
 } g_cfg;
 
@@ -84,6 +85,7 @@ static void LoadConfig() {
         else if (k == "liveDebugFrame") g_cfg.liveDebugFrame = atoi(v.c_str());
         else if (k == "uiLayer") g_cfg.uiLayer = atoi(v.c_str()) != 0;
         else if (k == "uiKeep3D") g_cfg.uiKeep3D = atoi(v.c_str()) != 0;
+        else if (k == "uiDual") g_cfg.uiDual = atoi(v.c_str()) != 0;
         else if (k == "uiDumpEvery") g_cfg.uiDumpEvery = atoi(v.c_str());
         else if (k == "captureFrames") {
             g_cfg.captureFrames.clear();
@@ -370,6 +372,8 @@ typedef void(STDMETHODCALLTYPE* PFN_SetRS)(ID3D11DeviceContext*, ID3D11Rasterize
 typedef void(STDMETHODCALLTYPE* PFN_SetVP)(ID3D11DeviceContext*, UINT, const D3D11_VIEWPORT*);
 typedef void(STDMETHODCALLTYPE* PFN_UpdateSub)(ID3D11DeviceContext*, ID3D11Resource*, UINT, const D3D11_BOX*, const void*, UINT, UINT);
 typedef void(STDMETHODCALLTYPE* PFN_ClearRTV)(ID3D11DeviceContext*, ID3D11RenderTargetView*, const FLOAT[4]);
+typedef void(STDMETHODCALLTYPE* PFN_ClearDSV)(ID3D11DeviceContext*, ID3D11DepthStencilView*, UINT, FLOAT, UINT8);
+static PFN_ClearDSV o_ClearDSV;
 
 static PFN_SetCB o_VSSetCB, o_PSSetCB; static PFN_SetSRV o_PSSetSRV; static PFN_SetPS o_PSSetShader; static PFN_SetVS o_VSSetShader;
 static PFN_DrawIndexed o_DrawIndexed; static PFN_Draw o_Draw; static PFN_Map o_Map; static PFN_Unmap o_Unmap;
@@ -513,8 +517,16 @@ static void TrackFade() {
 
 #include "ui.inc"
 
-// Returns true when the draw is not to be executed (ui layer: world geometry, see ui.inc).
-static bool OnDraw(const char* kind, UINT count, UINT start, INT base, UINT inst) {
+// uiDual: a clear of the depth/stencil buffer the game uses with the backbuffer is repeated on the private one (ui.inc).
+static void STDMETHODCALLTYPE h_ClearDSV(ID3D11DeviceContext* c, ID3D11DepthStencilView* d, UINT flags, FLOAT depth, UINT8 stencil) {
+    o_ClearDSV(c, d, flags, depth, stencil);
+    if (IsImm(c) && g_cfg.uiDual && d && d == g_uiBBDsv && g_uiDualDSV) o_ClearDSV(c, g_uiDualDSV, flags, depth, stencil);
+    Reassert(c);
+}
+
+// Returns bit 0 when the draw is not to be executed (ui layer: world geometry, see ui.inc), bit 1 when it is to be drawn
+// a second time into the private layer target (uiDual).
+static int OnDraw(const char* kind, UINT count, UINT start, INT base, UINT inst) {
     g_fs.draws++; g_fs.vsSet.insert(g_st.vs);
     TrackFade();
     UINT prims = count / 3; g_fs.prims += (uint64_t)prims * (inst ? inst : 1);
@@ -533,7 +545,8 @@ static bool OnDraw(const char* kind, UINT count, UINT start, INT base, UINT inst
     if (g_capRec) CaptureDraw(kc, count, start, base, inst);
     if (g_live) LiveDraw(kc, count, start, base, inst);
     bool skip = UiSkipDraw(kc);
-    if (!g_dump) return skip;
+    int ret = (skip ? 1 : 0) | (UiDualWants(kc) ? 2 : 0);
+    if (!g_dump) return ret;
     auto pit = g_ps.find(g_st.ps);
     auto lit = g_layouts.find(g_st.il);
     auto sit = g_views.find(g_st.psSRV[0]);
@@ -550,17 +563,27 @@ static bool OnDraw(const char* kind, UINT count, UINT start, INT base, UINT inst
                        w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15]);
     }
     if (skip) fprintf(g_dump, "     (left out: ui layer)\n");
-    return skip;
+    if (ret & 2) fprintf(g_dump, "     (drawn again into the private 2D layer)\n");
+    return ret;
 }
 static void STDMETHODCALLTYPE h_DrawIndexed(ID3D11DeviceContext* c, UINT n, UINT s, INT b) {
-    if (IsImm(c)) { g_fs.drawIdx++; if (OnDraw("DrawIndexed", n, s, b, 0)) { Reassert(c); return; } } o_DrawIndexed(c, n, s, b); Reassert(c);
+    int r = 0;
+    if (IsImm(c)) { g_fs.drawIdx++; r = OnDraw("DrawIndexed", n, s, b, 0); if (r & 1) { Reassert(c); return; } }
+    o_DrawIndexed(c, n, s, b); if (r & 2) UiDualDraw(c, 0, n, 0, s, b, 0); Reassert(c);
 }
-static void STDMETHODCALLTYPE h_Draw(ID3D11DeviceContext* c, UINT n, UINT s) { if (IsImm(c)) OnDraw("Draw", n, s, 0, 0); o_Draw(c, n, s); Reassert(c); }
+static void STDMETHODCALLTYPE h_Draw(ID3D11DeviceContext* c, UINT n, UINT s) {
+    int r = IsImm(c) ? OnDraw("Draw", n, s, 0, 0) : 0;
+    o_Draw(c, n, s); if (r & 2) UiDualDraw(c, 1, n, 0, s, 0, 0); Reassert(c);
+}
 static void STDMETHODCALLTYPE h_DrawIndexedInstanced(ID3D11DeviceContext* c, UINT n, UINT inst, UINT s, INT b, UINT si) {
-    if (IsImm(c)) { g_fs.drawInst++; if (OnDraw("DrawIndexedInstanced", n, s, b, inst)) { Reassert(c); return; } } o_DrawIndexedInstanced(c, n, inst, s, b, si); Reassert(c);
+    int r = 0;
+    if (IsImm(c)) { g_fs.drawInst++; r = OnDraw("DrawIndexedInstanced", n, s, b, inst); if (r & 1) { Reassert(c); return; } }
+    o_DrawIndexedInstanced(c, n, inst, s, b, si); if (r & 2) UiDualDraw(c, 2, n, inst, s, b, si); Reassert(c);
 }
 static void STDMETHODCALLTYPE h_DrawInstanced(ID3D11DeviceContext* c, UINT n, UINT inst, UINT s, UINT si) {
-    if (IsImm(c)) { g_fs.drawInst++; OnDraw("DrawInstanced", n, s, 0, inst); } o_DrawInstanced(c, n, inst, s, si); Reassert(c);
+    int r = 0;
+    if (IsImm(c)) { g_fs.drawInst++; r = OnDraw("DrawInstanced", n, s, 0, inst); }
+    o_DrawInstanced(c, n, inst, s, si); if (r & 2) UiDualDraw(c, 3, n, inst, s, 0, si); Reassert(c);
 }
 
 struct CtxSlot { int idx; void* hook; void** orig; const char* name; int reverts; };
@@ -577,6 +600,7 @@ static CtxSlot g_ctxCustom[] = {
     {36, (void*)h_SetDepth, (void**)&o_SetDepth, "OMSetDepthStencilState", 0}, {43, (void*)h_SetRS, (void**)&o_SetRS, "RSSetState", 0},
     {44, (void*)h_SetVP, (void**)&o_SetVP, "RSSetViewports", 0}, {48, (void*)h_UpdateSub, (void**)&o_UpdateSub, "UpdateSubresource", 0},
     {50, (void*)h_ClearRTV, (void**)&o_ClearRTV, "ClearRenderTargetView", 0},
+    {53, (void*)h_ClearDSV, (void**)&o_ClearDSV, "ClearDepthStencilView", 0},
 };
 static CtxSlot g_ctxSlots[128]; static int g_ctxSlotN = 0;   // every hooked slot: custom hook or generic thunk
 static void BuildCtxSlots() {
@@ -637,6 +661,7 @@ static HRESULT STDMETHODCALLTYPE h_Present(IDXGISwapChain* sc, UINT sync, UINT f
                 ms.ullAvailVirtual >> 20, g_bufs.size(), g_texs.size(), g_views.size(), g_staleBufs, g_notBufMaps);
             if (g_uiOn) Log("   ui layer: sent %llu same %llu empty %llu failed %llu; world draws left out %llu, other main-pass draws kept %llu; last: alpha 0 %u, 255 %u, between %u, coloured %u px; %.1f ms",
                             g_uiSent, g_uiSame, g_uiEmpty, g_uiFail, g_uiSkipped, g_uiKept, g_uiA0, g_uiA255, g_uiAmid, g_uiLit, g_uiMs);
+            if (g_uiOn && g_cfg.uiDual) Log("   ui dual: %llu draws repeated into the private layer, %llu failed", g_uiDualDraws, g_uiDualFail);
         }
         if ((g_frame % (g_cfg.summaryEvery * 10)) == 0) {
             std::string r; for (int k = 0; k < g_ctxSlotN; k++) { auto& sl = g_ctxSlots[k]; if (sl.reverts) { char t[64]; snprintf(t, sizeof(t), "%s=%d ", sl.name, sl.reverts); r += t; } }
