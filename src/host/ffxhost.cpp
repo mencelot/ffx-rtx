@@ -209,7 +209,14 @@ static const float kSkyExtent = 4000.0f;   // a draw wider than this (world unit
 
 // ------------------------------------------------------------------ scene store
 struct Shader { uint32_t id = 0; bool ps = false; uint64_t hash = 0; int32_t cbSize = -1, scene = -1, world = -1, worldView = -1, wvp = -1, viewProj = -1, bones = -1, bonesSize = 0, cloth = -1, lgtVec = -1, lgtClr = -1, alphaThr = -1; std::string inputs, binds; };
-static bool IsWaterPs(const Shader* p) { return p && p->ps && p->binds.find("ColorBuffer:t0") != std::string::npos && p->binds.find("NormalMapSampler:t") != std::string::npos; }
+// Two variants of phyrewatershader.fx are water: the refracting one (ColorBuffer in t0; Submerged Ruins) and the one without
+// refraction that lights the sheet from a cube map through two ripple normal maps (PS 40984f9084eb47b4, the sea of the
+// Zanarkand intro; seen 12 Dec 2026 as a flat red sheet, drawn with its base texture and no ripples).
+static bool IsWaterPs(const Shader* p) {
+    if (!p || !p->ps || p->binds.find("NormalMapSampler:t") == std::string::npos) return false;
+    return p->binds.find("ColorBuffer:t0") != std::string::npos ||
+           (p->binds.find("NormalMap2Sampler:t") != std::string::npos && p->binds.find("CubeMapSampler:t") != std::string::npos);
+}
 static int BindSlot(const Shader* p, const char* name) {   // "name:tN" in the shader's bind list -> N, else -1
     if (!p) return -1;
     std::string k = std::string(name) + ":t"; size_t at = 0;
@@ -702,7 +709,11 @@ static const char* BuildVerts(const Scene& sc, const Draw& d, const DrawMeta& m,
     if (d.r.count < 3) return "empty draw";   // the game issues DrawIndexed(0) for idle effects; an empty mesh crashes Remix
     bool missing = false;
     Attr pos = FindAttr(sc, d, "POSITION", 0, &missing), nrm = FindAttr(sc, d, "NORMAL", 0, &missing), uv = FindAttr(sc, d, "TEXCOORD", 0, &missing);
-    if (m.mode & 0x800000) { bool miss2 = false; Attr uv2 = FindAttr(sc, d, "TEXCOORD", 2, &miss2); if (uv2.ok && !miss2) uv = uv2; }   // water: the ripple normal map's UV set
+    if (m.mode & 0x800000) {   // water: the ripple normal map's UV set (TEXCOORD2 in the refracting variant, TEXCOORD6 in the cube-mapped one)
+        bool miss2 = false; Attr uv2 = FindAttr(sc, d, "TEXCOORD", 2, &miss2);
+        if (!uv2.ok || miss2) { miss2 = false; uv2 = FindAttr(sc, d, "TEXCOORD", 6, &miss2); }
+        if (uv2.ok && !miss2) uv = uv2;
+    }
     const Buf* ib = sc.FindBuf(d.r.ib, d.r.ibVer);
     if (!ib || missing) return "missing buffer";
     if (!pos.ok) return "no position";
