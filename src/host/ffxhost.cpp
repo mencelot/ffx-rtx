@@ -106,6 +106,8 @@ static std::vector<ResLight> g_resLights;   // lights.ini sphere lights (x light
 static bool g_vcLights = false;              // --vc-lights: residual also divides by the sphere lights (default off since runs/tune-35..38:
                                             // the modelled fire darkened the ground's albedo more than Remix's fire relit it)
 static float g_vcLightUnits = 1.5f;         // --vc-light-units u: fit units per "white surface shows" unit (fit K 0.60 / key 0.40)       // --vc-const k: environment residual forced to k (diagnosis)
+static float g_envAmbient = 0.0f;   // --env-ambient k: the scenery emits texture x vertex colour x k: the flat ambient part of the game's baked light
+                                    // (fit: 0.47 0.45 0.41), which no Remix light supplies (a wide distant light has no effect, 12 Dec 2026)
 static float g_roughness = 0.7f;   // --roughness r: opaque materials' roughness
 static float g_chrTex = 1.6f;       // --chr-tex k: character (skinned) albedo textures scaled by k in their own (gamma) space:
                                     // the game lights characters apart (phyrechrlit key ~1.35, in gamma space)
@@ -1459,6 +1461,9 @@ struct Renderer {
         if ((mode & 0x100000) && !(mode & 6) && g_chrAmbient > 0 && mi.albedoTexture) {   // character ambient (see g_chrAmbient)
             mi.emissiveTexture = mi.albedoTexture; mi.emissiveIntensity = g_chrAmbient; mi.emissiveColorConstant = {1, 1, 1};
         }
+        if (!(mode & 0x900007) && g_envAmbient > 0 && mi.albedoTexture) {   // opaque scenery: not character, water, blend, sky, effect
+            mi.emissiveTexture = mi.albedoTexture; mi.emissiveIntensity = g_envAmbient; mi.emissiveColorConstant = {1, 1, 1}; mi.hash = Fnv(&g_envAmbient, 4, mi.hash);
+        }
         if ((mode & 4) && (mode & 0x400000)) {   // baked effect piece (MakeFxMesh): hue x level, brightness in vertex alpha, no texture
             uint32_t q = (uint32_t)(mode >> 4) & 0xFFF;
             float hue[3] = {((q >> 8) & 15) / 15.0f, ((q >> 4) & 15) / 15.0f, (q & 15) / 15.0f};
@@ -2589,6 +2594,7 @@ int main(int argc, char** argv) {
         else if (a == "--fx-bake-gamma" && i + 1 < argc) g_fxBakeGamma = (float)atof(argv[++i]);
         else if (a == "--vc-light-units" && i + 1 < argc) g_vcLightUnits = (float)atof(argv[++i]);
         else if (a == "--vc-const" && i + 1 < argc) g_vcConst = (float)atof(argv[++i]);
+        else if (a == "--env-ambient" && i + 1 < argc) g_envAmbient = (float)atof(argv[++i]);
         else if (a == "--roughness" && i + 1 < argc) g_roughness = (float)atof(argv[++i]);
         else if (a == "--tex-mips" && i + 1 < argc) g_texMips = std::max(1, atoi(argv[++i]));
         else if (a == "--chr-tex" && i + 1 < argc) g_chrTex = (float)atof(argv[++i]);
