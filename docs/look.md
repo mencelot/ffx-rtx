@@ -119,8 +119,15 @@ real lights on surfaces that respond to light. The painted look stays as the ref
   a scene whose sky is not night (`--sun-night`), or that has no sky, keeps the game's own shapes (`--beam-day 1`
   lifts this).
 - Camera-fixed effects (logo, credits) go to the 2D layer.
-- Open: lightning arrives as flat-shaded triangles without the game's glow pass; about 50 effect shader types are
-  not translated (see ffx-engine.md).
+- **Night scenes** (a sky under the night level with no bright side): far additive effects of up to 96 triangles
+  are baked (64 elsewhere), and their background is the sky's own display level in grey instead of the intro's
+  sunset colours. This is what turns the Submerged Ruins' lightning from flat purple triangles into a violet cloud.
+  The intro's dusk sky is under the night level too but has a sunset side, and keeps the sunset background.
+- The stack sum of a connected sheet is taken a little inside each grid point's own triangle
+  (`--fx-bake-nudge`), or every shared edge counts the layer twice and shows as a seam. Piles of indexed quads
+  keep the old count, which the intro was tuned with.
+- Open: the game's glow pass is not reproduced; about 50 effect shader types are not translated (see
+  ffx-engine.md).
 
 ## 2D layer, fades, black frames
 

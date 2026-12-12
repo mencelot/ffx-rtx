@@ -81,6 +81,14 @@ static float g_fxBakeBgRgb[3] = {0.6f, 0.35f, 0.22f};   // tune-66: the sunset s
 //   // --fx-bake-bg-rgb r g b (r < 0: grey --fx-bake-bg): background of far effects per channel.
                                      // Orange 0.62/0.42/0.25 whitens the 1820 sprites like the game but tints the haze teal over the
                                      // darker mountain (runs/tune-52/53: 10.5 vs grey 10.4, shots/spark7-zoom.png)
+static float g_fxBakeBgNight = 1.0f; // --fx-bake-bg-night 0: off. In a night scene (sky level under --sun-night, no bright side) the background of far effects is the sky's own
+                                     // display level, grey: the sunset values above turned the Submerged Ruins' violet lightning pink (red counted
+                                     // over a 0.6 background is worth far more light than blue over 0.22). Level 0.015 -> 0.148; the game's sky there is 0.157.
+static float g_fxBakeNudge = 0.004f; // --fx-bake-nudge x (0 = as before 13 Dec 2026): the stack sum is taken this share of the way from a grid point towards
+                                     // its own triangle's middle. On an edge two triangles of a closed sheet both cover the point and the layer counted
+                                     // twice (six times at a fan's hub): seams along every edge of the lightning sheets, bright or dark with the background.
+                                     // Only for meshes that are not piles of indexed quads (fewer than a quarter of the triangles share two indices with
+                                     // the next one): the intro's sun halo and glitter sheets were tuned with the old count and keep it.
 static float g_fxBakeBgNear = 0.15f; // --fx-bake-bg-near B: background for effects nearer than --fx-bake-far units to the camera
 static float g_fxBakeFar = 500.0f;   // (the campfire smoke 351 sits over dark rock, B ~0.15; the sunset halo at ~1800 over the sky)
 static int g_fxProbeL = -1, g_fxProbeA = 64; static float g_fxProbeD = 60.0f; static int g_fxProbeFlip = 0; static uint32_t g_fxProbeCol[3] = {0, 0, 0};
@@ -108,6 +116,9 @@ static int g_fxBakeTris = 64;
 static int g_fxBakeSheetTris = 256;
 static int g_fxBakeSheetTexels = 32;  // --fx-bake-sheet-texels n: their subdivision (texels per step; the tinted texture's alpha
                                       // carries the per-texel glitter, the grid only colour / brightness; 8 cost ~40 ms a frame live)
+static int g_fxBakeNightTris = 96;    // --fx-bake-night-tris n: the far limit in a night scene. The Submerged Ruins' lightning is three additive sheets of 80
+                                      // triangles with a colour gradient per vertex; unbaked, each triangle has one colour (flat purple shards). Raising the
+                                      // far limit for every scene moved the intro by a level (logo 106 94 71 -> 105 93 71), so it is tied to night.
 static int g_fxBakeFarTris = 64;      // --fx-bake-far-tris n: additive effects beyond --fx-bake-far may have up to n triangles (256 bakes
                                       // 1820's 192-triangle haze: 1820 13.5 -> 13.0 but 1000 10.0 -> 10.5, a white horizon band too bright
                                       // and a streak at 1820, runs/tune-54; the campfire's 96-triangle flames, near, bake worse: tune-53)   // --fx-bake-sheet-tris n: the same limit for the vfxdefault glitter sheets (192 triangles)        // --fx-bake-tris m: draws with more triangles keep the constant-colour path
@@ -1018,6 +1029,9 @@ static bool FogFrom(const Scene& sc, const Draw& d, FogInfo& f) {
     return f.have;
 }
 
+// --cam-turn yaw,pitch[,fovY] (degrees; replays): look to the right and up of the captured camera, to see what the game drew outside its own
+// view (13 Dec 2026: the Submerged Ruins' lightning sheets stand high to the right of the capture's view). What the game culled stays missing.
+static float g_camYaw = 0.0f, g_camPitch = 0.0f, g_camFov = 0.0f;
 static bool CameraFrom(const Scene& sc, const Draw& d, remixapi_CameraInfoParameterizedEXT& pc) {
     const Shader* vs = sc.VS(d);
     if (!vs || vs->scene < 0 || vs->scene + 85 * 4 + 8 > (int)d.vsCb.size()) return false;
@@ -1029,6 +1043,14 @@ static bool CameraFrom(const Scene& sc, const Draw& d, remixapi_CameraInfoParame
     pc.right = {V[0], V[1], V[2]}; pc.up = {V[4], V[5], V[6]}; pc.forward = {-V[8], -V[9], -V[10]};
     pc.fovYInDegrees = 2.0f * atanf(1.0f / P[5]) * 57.29578f; pc.aspect = P[5] / P[0];
     pc.nearPlane = nf[0] > 0 ? nf[0] : 0.1f; pc.farPlane = nf[1] > pc.nearPlane ? std::min(nf[1], 10000.0f) : 10000.0f;
+    if (g_camYaw != 0 || g_camPitch != 0) {
+        const float cy = cosf(g_camYaw / 57.29578f), sy = sinf(g_camYaw / 57.29578f), cp = cosf(g_camPitch / 57.29578f), sp = sinf(g_camPitch / 57.29578f);
+        auto yaw = [&](remixapi_Float3D& v) { const float x = v.x * cy - v.z * sy, z = v.x * sy + v.z * cy; v.x = x; v.z = z; };   // about the world's up axis
+        yaw(pc.right); yaw(pc.up); yaw(pc.forward);
+        const remixapi_Float3D f = pc.forward, u = pc.up;                                                                       // about the camera's right axis
+        pc.forward = {f.x * cp + u.x * sp, f.y * cp + u.y * sp, f.z * cp + u.z * sp}; pc.up = {u.x * cp - f.x * sp, u.y * cp - f.y * sp, u.z * cp - f.z * sp};
+    }
+    if (g_camFov > 0) pc.fovYInDegrees = g_camFov;
     return true;
 }
 
@@ -1208,6 +1230,7 @@ struct Renderer {
     bool fxBakeSheet = false;          // ... and it is a vfxdefault sheet (--fx-bake-sheet-texels)
     double bakeMs = 0; size_t bakeVerts = 0;   // this frame's effect bake: time, grid vertices
     float fxBakeBgNext = -1;           // its background (display value) for the bake; < 0: g_fxBakeBg
+    float fxBakeBgSky = -1;            // night scene: the sky's display level, the background of far effects (g_fxBakeBgNight); kept while the scene lasts
     float fxXfNext[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};   // the next effect mesh's world transform (view-plane stack sum)
     void FxBackground(const std::vector<remixapi_HardcodedVertex>& verts, const float* xf) {   // near the camera: dark scenery
         memcpy(fxXfNext, xf, sizeof(fxXfNext));
@@ -1270,7 +1293,14 @@ struct Renderer {
         auto hq = domeHashOf.find(h); if (hq == domeHashOf.end()) return;
         auto s2 = sunShOf.find(hq->second);
         if (s2 != sunShOf.end()) { memcpy(g_sunSh, s2->second.data(), sizeof(g_sunSh)); g_sunShOn = true; g_sunShKey = hq->second; }
-        { auto lq = domeLevelOf.find(hq->second); g_sunLevel = lq != domeLevelOf.end() ? lq->second.first : 0.0f; g_sunKind = lq != domeLevelOf.end() ? lq->second.second : (kind1 ? 1 : 2); }
+        { auto lq = domeLevelOf.find(hq->second); g_sunLevel = lq != domeLevelOf.end() ? lq->second.first : 0.0f; g_sunKind = lq != domeLevelOf.end() ? lq->second.second : (kind1 ? 1 : 2);
+          // a night sky without a bright side (the same test as the sun from the sky, Lights::UpdateSun): the intro's dusk is under the night level too,
+          // but its far effects stand before the sunset and keep the sunset background
+          bool sunSide = false;
+          if (s2 != sunShOf.end() && g_sunKind == 1) { auto lum = [](const float* c) { return 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2]; };
+              const float l0 = lum(g_sunSh[0]), d[3] = {lum(g_sunSh[3]), lum(g_sunSh[1]) - 0.866f * l0, lum(g_sunSh[2])}, side = sqrtf(d[0] * d[0] + d[2] * d[2]);
+              sunSide = l0 > 0 && sqrtf(side * side + d[1] * d[1]) >= g_sunClear * l0 && !(d[1] < 0 && side < g_sunSide * l0); }
+          fxBakeBgSky = lq != domeLevelOf.end() && g_sunLevel < g_sunNight && !sunSide ? powf(std::max(0.0f, g_sunLevel), 1.0f / 2.2f) : -1.0f; }
         auto sq = domeShOf.find(hq->second);
         if (kind1 && sq != domeShOf.end()) { memcpy(g_domeSh, sq->second.data(), sizeof(g_domeSh)); g_domeShOn = true; g_domeShKey = hq->second | 1; }
     }
@@ -1903,6 +1933,8 @@ struct Renderer {
             // Pass 1 (serial): subdivision and output slot per triangle. Pass 2 fills the slots; each triangle writes only its
             // own range, so large bakes run over the cores (the campfire re-bakes 20..36 thousand grid vertices every frame,
             // 15..21 ms on one core: more than half of a 33 ms game frame, and game frames were dropped).
+            size_t npair = 0; for (size_t t2 = 0; t2 < nt; t2++) npair += tu[t2].pairNext;
+            const float nudge = npair * 4 < nt ? g_fxBakeNudge : 0.0f;   // see g_fxBakeNudge
             auto triNOf = [&](size_t t) -> int {
                 const remixapi_HardcodedVertex* V[3] = {&verts[idx[t * 3]], &verts[idx[t * 3 + 1]], &verts[idx[t * 3 + 2]]};
                 const float* C[3] = {&g_fxHdr[idx[t * 3] * 4], &g_fxHdr[idx[t * 3 + 1] * 4], &g_fxHdr[idx[t * 3 + 2] * 4]};
@@ -1949,7 +1981,9 @@ struct Renderer {
                     for (int k = 0; k < 3; k++) lay[k] = std::min(std::max(0.0f, txh[k] * c[k]), 1.0f) * a;
                     if (g_fxBakeBg >= 0 || g_fxBakeClip > 0 || g_fxBakeGamma != 1.0f) {   // stack sum at this uv (layers of this draw at about this place), in game units with tex.a
                         float S[3] = {0, 0, 0}, ta = (g_fxBakeTex && dt) ? tx[3] : 1.0f, q[2] = {uv[0], uv[1]};
-                        bool qok = !scr || project(v.position, q);
+                        float qp[3]; for (int k = 0; k < 3; k++) qp[k] = v.position[k] + nudge * ((V[0]->position[k] + V[1]->position[k] + V[2]->position[k]) / 3.0f - v.position[k]);
+                        if (!scr) for (int k = 0; k < 2; k++) q[k] += nudge * ((V[0]->texcoord[k] + V[1]->texcoord[k] + V[2]->texcoord[k]) / 3.0f - q[k]);
+                        bool qok = !scr || project(qp, q);
                         static const std::vector<uint32_t> kNone;
                         const std::vector<uint32_t>& cand = qok ? grid[cellOf(q[1], 1) * G + cellOf(q[0], 0)] : kNone;
                         size_t skip = (size_t)-1;   // the other half of a quad that already counted
@@ -1978,7 +2012,7 @@ struct Renderer {
                         }
                         for (int k = 0; k < 3; k++) if (S[k] > 1e-6f) {
                             float T;
-                            if (g_fxBakeBg >= 0) { float B = std::min(fxBakeBgNext >= 0 ? fxBakeBgNext : g_fxBakeBgRgb[0] >= 0 ? g_fxBakeBgRgb[k] : g_fxBakeBg, 0.99f); T = g_pow22(B + std::min(S[k], 1 - B)) - g_pow22(B); }
+                            if (g_fxBakeBg >= 0) { float B = std::min(fxBakeBgNext >= 0 ? fxBakeBgNext : (g_fxBakeBgNight > 0 && fxBakeBgSky >= 0) ? fxBakeBgSky : g_fxBakeBgRgb[0] >= 0 ? g_fxBakeBgRgb[k] : g_fxBakeBg, 0.99f); T = g_pow22(B + std::min(S[k], 1 - B)) - g_pow22(B); }
                             else { T = g_fxBakeClip > 0 ? std::min(S[k], g_fxBakeClip) : S[k]; if (g_fxBakeGamma != 1.0f) T = powf(T, g_fxBakeGamma); }
                             f[k] = T / S[k];
                         }
@@ -2251,7 +2285,7 @@ struct Renderer {
                 for (uint64_t k : nowKeys) if (prevStatic.count(k)) { sameScene = true; break; }
                 if (!sameScene && !prevStatic.empty()) {
                     if (nSceneLog++ < 40) Log("scene change (%zu static draws, none known): %zu sky parts dropped", nowKeys.size(), sky1Seen.size());
-                    sky1Seen.clear(); sky1Baked = nullptr; sky1BakedKey = 0; sky1Blend = false;
+                    sky1Seen.clear(); sky1Baked = nullptr; sky1BakedKey = 0; sky1Blend = false; fxBakeBgSky = -1;
                     fitKeys.clear(); fitSum = LightFit(); sceneFrames = 0; fitFrozen = false; g_sunFitOn = false;
                 }
                 sceneFrames++;
@@ -2350,7 +2384,7 @@ struct Renderer {
                                (ph == 0xdc8d087b034b49f9ULL && d.r.srcBlend == 5 && d.r.destBlend == 2);   // tex 2c a: the bake's layer without the clamp
                     bool sheet = ph == 0xa7f564f9729de741ULL && d.r.srcBlend == 2 && d.r.destBlend == 6;
                     uint32_t nt = d.r.count / 3; fxAlphaBlendNext = ph == 0xa377bbac22c47c36ULL;
-                    fxBakeNext = g_fxBake && ((add && nt <= (uint32_t)std::max(g_fxBakeTris, g_fxBakeFarTris)) || (sheet && nt <= (uint32_t)g_fxBakeSheetTris));
+                    fxBakeNext = g_fxBake && ((add && nt <= (uint32_t)std::max(g_fxBakeTris, std::max(g_fxBakeFarTris, fxBakeBgSky >= 0 ? g_fxBakeNightTris : 0))) || (sheet && nt <= (uint32_t)g_fxBakeSheetTris));
                     fxBakeNearLimit = add && nt > (uint32_t)g_fxBakeTris; fxBakeSheet = sheet;
                 }
             }
@@ -3160,6 +3194,10 @@ int main(int argc, char** argv) {
         if (a == "--beam-vol" && i + 1 < argc) { g_beamVol = (float)atof(argv[++i]); continue; }
         if (a == "--beam-keep-cones") { g_beamKeepCones = 1.0f; continue; }
         if (a == "--beam-day" && i + 1 < argc) { g_beamDay = (float)atof(argv[++i]); continue; }
+        if (a == "--fx-bake-bg-night" && i + 1 < argc) { g_fxBakeBgNight = (float)atof(argv[++i]); continue; }
+        if (a == "--fx-bake-night-tris" && i + 1 < argc) { g_fxBakeNightTris = atoi(argv[++i]); continue; }
+        if (a == "--fx-bake-nudge" && i + 1 < argc) { g_fxBakeNudge = (float)atof(argv[++i]); continue; }
+        if (a == "--cam-turn" && i + 1 < argc) { sscanf(argv[++i], "%f,%f,%f", &g_camYaw, &g_camPitch, &g_camFov); continue; }
         if (a == "--conf" && i + 1 < argc) { g_confArgs.push_back(argv[++i]); continue; }
         if (a == "--no-fx-more") { g_fxMore = false; continue; }
         if (a == "--fx-prem-gain" && i + 1 < argc) { g_fxPremGain = (float)atof(argv[++i]); continue; }

@@ -216,8 +216,11 @@ default  (a377bbac, SRC_ALPHA/INV_SRC_ALPHA): the same, straight alpha
   (`ZERO/INV_SRC_ALPHA`) and subtracting (`REV_SUBTRACT`) sheets, one that reads the rendered frame, and opaque
   ones. The archive ships the engine's own list, `shaders/vfxshader_fx.txt`.
 - Searchlight beams are long thin additive cones with a short brighter core each. Fog banks are blended billboards
-  whose alpha varies over time. Lightning is untextured additive geometry with a vertex colour gradient, plus the
-  game's glow pass.
+  whose alpha varies over time.
+- Lightning in the Submerged Ruins is not a bolt. It is three shallow cones of 80 triangles each, about 2000 units
+  wide, 480 above the camera, drawn additive with `dcd859b2`: a cloud texture (in slot t1; t0 is the depth buffer)
+  times a vertex colour that goes from near white at the hub through violet to black at the rim. Alpha is one
+  value per cone and carries the flash (0.28, 0.37, 0.47 in one captured frame). The glow pass adds to it.
 - Some effects are drawn on a plane fixed to the camera (the intro logo, the credits). Their
   `WorldViewProjection` is a parallel projection. They belong to the 2D layer, not the world.
 

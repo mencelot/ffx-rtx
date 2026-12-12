@@ -37,7 +37,8 @@ Most of the game has not been visited.
   bed, as real water does outside a cone of about 49 degrees from straight up (total internal reflection).
 - Besaid beach: the game's painted shade sheets show as grey see-through triangles; the cove under the cliff is
   very dark.
-- Lightning renders as flat-shaded triangles; the game's glow pass is not reproduced.
+- Lightning in the Submerged Ruins is a smooth violet cloud on replays now; not seen live, and the game's glow
+  pass is still not reproduced. Lightning of other scenes has not been met.
 - Fog banks are much fainter than in the original, because the game blends them towards a colour and the host can
   only add light. Remix distance fog cannot express the game's fog ceiling.
 - Characters: bright cloth is over the game's level in the painted look; face shader variants with layered

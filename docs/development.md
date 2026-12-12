@@ -86,6 +86,7 @@ Most problems are solved offline on one captured frame.
    captures and builds a sheet against the game's picture.
 5. **Try variants** with host switches rather than rebuilds. Nearly every look parameter has one. `--hide-seq a,b`
    hides draws by sequence number (note: a hidden draw is skipped entirely, including any light made from it).
+   `--cam-turn yaw,pitch[,fov]` turns the replay's camera, to see what the game drew outside its own view.
 6. **Check live**, then compare against the game side by side (`tools\sidegrab.py`).
 
 A capture is a game asset. Keep captures, extracted shaders, converted textures and screenshots out of commits;
