@@ -118,6 +118,7 @@ static float g_chrLightGamma = 1.4f; // --chr-light-gamma g: the exponent of tha
 static float g_chrLightMax = 1.6f;   // --chr-light-max m: light sums above m are clipped
 static float g_envAmbient = 0.0f;   // --env-ambient k: the scenery emits texture x vertex colour x k: the flat ambient part of the game's baked light
                                     // (fit: 0.47 0.45 0.41), which no Remix light supplies (a wide distant light has no effect, 12 Dec 2026)
+static std::wstring g_lightsFile = L"lights.ini";   // --lights-file <name>: the lights file (in the run folder unless a full path)
 static std::wstring g_pbrDir;      // --pbr-dir <folder>: <texture hash>_n.dds (octahedral normals), _r.dds (roughness), _m.dds (metal) for the
                                    // opaque and character materials, made by tools\pbr_export.py, pbrify_ffx.py, pbr_dds.py (NOTES 52)
 static float g_roughness = 0.7f;   // --roughness r: opaque materials' roughness
@@ -1402,12 +1403,17 @@ struct Renderer {
     }
     // PBR maps of a texture (see g_pbrDir), found by the hash of its unscaled content: the name pbr_export.py gave its picture.
     struct PbrFiles { std::wstring n, r, m; };
-    std::map<uint32_t, PbrFiles> pbrOf; int nPbr = 0;
+    std::map<uint32_t, PbrFiles> pbrOf; int nPbr = 0; bool pbrDirFull = false;
     const PbrFiles* PbrFor(uint32_t texId) {
         auto pi = pbrOf.find(texId); if (pi != pbrOf.end()) return &pi->second;
         PbrFiles pf; auto tit = sc.texs.find(texId);
         if (tit != sc.texs.end() && !g_pbrDir.empty()) {
             const Tex& t = tit->second; wchar_t name[40]; swprintf(name, 40, L"\\%016llx_", (unsigned long long)Fnv(t.data.data(), t.data.size(), t.fmt * 31ULL + t.w));
+            if (!pbrDirFull) {   // once: a full path without ".." (a relative folder is under the run folder); Remix crashed on "host\..\pbr\dds" (12 Dec 2026)
+                std::wstring p = g_pbrDir.size() > 1 && g_pbrDir[1] == L':' ? g_pbrDir : runDir + L"\\" + g_pbrDir; wchar_t full[1024];
+                DWORD k = GetFullPathNameW(p.c_str(), 1024, full, nullptr); if (k > 0 && k < 1024) p = full;
+                g_pbrDir = p; pbrDirFull = true; Log("pbr maps folder: %ls", g_pbrDir.c_str());
+            }
             const std::wstring base = g_pbrDir + name; std::wstring* slot[3] = {&pf.n, &pf.r, &pf.m}; const wchar_t* ext[3] = {L"n.dds", L"r.dds", L"m.dds"};
             for (int k = 0; k < 3; k++) { std::wstring p = base + ext[k]; if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) *slot[k] = p; }
             if (!pf.n.empty() || !pf.r.empty() || !pf.m.empty()) nPbr++;
@@ -2286,9 +2292,12 @@ struct Lights {
     void Clear() { for (auto h : handles) rx.DestroyLight(h); handles.clear(); ClearChr(); }
     void UpdateChr(const float* set) {   // set: 3 x (dir[3], colour[3]); nullptr = keep the last
         if (g_chrLight) { if (!chrHandles.empty()) ClearChr(); return; }   // the characters carry their light themselves
+        if (!set) return;   // no character lights in this frame (boot logos, menus): keep the last. Without this a live run in the relit look
+                            // crashed at its first frame (12 Dec 2026: memcpy from nullptr; replays always carry a set)
         bool same = chrValid; for (int i = 0; i < 18 && same; i++) same = fabsf(set[i] - chrLast[i]) < 1e-3f;
         if (same) return;
         ClearChr(); memcpy(chrLast, set, sizeof(chrLast)); chrValid = true;
+        if (chrScale <= 0) return;   // no "chrlights" line in the lights file: no character lights as scene lights
         for (int i = 0; i < std::min(chrCount, 3); i++) {
             const float* L = set + i * 6; const float* c = L + 3;
             float len = sqrtf(L[0] * L[0] + L[1] * L[1] + L[2] * L[2]); if (len < 1e-4f || c[0] + c[1] + c[2] <= 0) continue;
@@ -2629,6 +2638,7 @@ int main(int argc, char** argv) {
         if (a == "--chr-light" && i + 1 < argc) { g_chrLight = atoi(argv[++i]); continue; }
         if (a == "--chr-light-gain" && i + 1 < argc) { g_chrLightGain = (float)atof(argv[++i]); continue; }
         if (a == "--chr-light-gamma" && i + 1 < argc) { g_chrLightGamma = (float)atof(argv[++i]); continue; }
+        if (a == "--lights-file" && i + 1 < argc) { std::string v = argv[++i]; g_lightsFile.assign(v.begin(), v.end()); continue; }
         if (a == "--pbr-dir" && i + 1 < argc) { std::string v = argv[++i]; g_pbrDir.assign(v.begin(), v.end()); while (!g_pbrDir.empty() && (g_pbrDir.back() == L'\\' || g_pbrDir.back() == L'/')) g_pbrDir.pop_back(); continue; }
         if (a == "--chr-hair-cull" && i + 1 < argc) { g_chrHairCull = atoi(argv[++i]); continue; }
         if (a == "--chr-cutout" && i + 1 < argc) { g_chrCutout = atoi(argv[++i]); continue; }
@@ -2824,7 +2834,7 @@ int main(int argc, char** argv) {
     if (!g_testUi.empty()) Log("test-ui %s: %s", g_testUi.c_str(), uiLayer.LoadFile(g_testUi.c_str()) ? "loaded" : "FAILED");
 
     Renderer rd(rx, sc, runDir);
-    Lights lights(rx, runDir + L"\\lights.ini");
+    Lights lights(rx, g_lightsFile.size() > 1 && g_lightsFile[1] == L':' ? g_lightsFile : runDir + L"\\" + g_lightsFile);
     lights.Poll(Now());   // before the first BuildFrame: the residual uses the sphere lights
     Fade fade(rx, runDir + L"\\rtx.conf");
     {   // emissive gains are defined at exposure bias -1.4 (the game's display brightness of sky, effects, overlay); keep them there

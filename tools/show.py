@@ -13,13 +13,26 @@ INI = paths.PROJECT / "hook.ini"
 LIVE_INI = "# ffxhook config (key=value), written by tools/show.py\nsummaryEvery=150\ndumpFrames=\ncaptureFrames=\nlive=1\nuiLayer=1\n"
 
 GAME_INI = pathlib.Path.home() / "Documents" / "SQUARE ENIX" / "FINAL FANTASY X&X-2 HD Remaster" / "GameSetting.ini"
-def set_game_resolution(w, h):
-    """The game's own window size (GameSetting.ini Resolution=W*H). Resizing its window while it runs makes it rebuild its
-    picture at the new size, which the hook does not follow (11 Dec 2026: 0 instances until it was put back)."""
+def screen_size():
+    """The primary monitor in real pixels (not scaled by the desktop's text size)."""
+    import ctypes
+    try: ctypes.windll.user32.SetProcessDPIAware()
+    except Exception: pass
+    return ctypes.windll.user32.GetSystemMetrics(0), ctypes.windll.user32.GetSystemMetrics(1)
+
+def set_game_display(w, h, mode):
+    """The game's own display settings, as its launcher's SETTING window writes them (GameSetting.ini): Resolution=W*H,
+    ScreenMode=SM_WINDOW | SM_BORDERLESS | SM_FULLSCREEN, Quality=VQ_HIGH. A fullscreen run sets the game itself to the
+    monitor's size, borderless (12 Dec 2026, the user: the base game runs at full fidelity and Remix draws over it, as in
+    their other Remix games). Resizing the game's window while it runs makes it rebuild its picture at the new size, which
+    the hook does not follow (11 Dec 2026: 0 instances until it was put back)."""
     try:
-        t = GAME_INI.read_text(); new = re.sub(r"(?m)^Resolution=.*$", f"Resolution={w}*{h}", t)
-        if new != t: GAME_INI.write_text(new); print(f"game resolution set to {w}*{h}", flush=True)
-    except Exception as e: print("game resolution not set:", e, flush=True)
+        t = GAME_INI.read_text(); new = t
+        for key, val in (("Resolution", f"{w}*{h}"), ("ScreenMode", mode), ("Quality", "VQ_HIGH")):
+            new = re.sub(rf"(?m)^{key}=.*$", f"{key}={val}", new)
+        if new != t: GAME_INI.write_text(new)
+        print(f"game display: {w}*{h} {mode} VQ_HIGH", flush=True)
+    except Exception as e: print("game display not set:", e, flush=True)
 
 def arrange_side():
     """Side by side, both always on top: the Remix picture at the top left, the game's own window right of it."""
@@ -46,7 +59,9 @@ def main():
     ffxctl.cmd_kill(a); time.sleep(1.5)
     crashfiles.archive()   # earlier runs' crash dumps out of host/ (moved to runs/crashes/<time>)
     ffxctl.cmd_hook(argparse.Namespace(action="on"))
-    set_game_resolution(*(([int(x) for x in a.window.split("x")] if a.side and not a.fullscreen else [1280, 720])))   # compare run: same size as the Remix window
+    if a.fullscreen: set_game_display(*screen_size(), "SM_BORDERLESS")   # the base game at the monitor's size, borderless; the Remix picture covers it
+    elif a.side: set_game_display(*[int(x) for x in a.window.split("x")], "SM_WINDOW")   # compare run: same size as the Remix window
+    else: set_game_display(1280, 720, "SM_WINDOW")
     INI.write_text(LIVE_INI + ("uiLayer=0\n" if a.side else "") + "".join(l.strip() + "\n" for l in a.hook_ini.split(",") if l.strip()))
     host_log = HOST / "ffxhost-live.log"
     if host_log.exists(): host_log.unlink()
