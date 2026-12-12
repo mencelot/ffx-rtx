@@ -6,8 +6,8 @@ work, effect shaders translated, and findings written down.
 ## Before you start
 
 - You need your own copy of the game, an RTX GPU and the set-up in [docs/development.md](docs/development.md).
-- **No licence has been chosen yet** (see the README). Until there is one, please open an issue to talk about
-  anything larger than a small fix before spending time on it.
+- The project is under the MIT licence ([LICENSE](LICENSE)). Contributions are accepted under the same licence.
+- For anything larger than a small fix, open an issue first so the work is not done twice.
 - Read [docs/status.md](docs/status.md) for what is open, and [docs/troubleshooting.md](docs/troubleshooting.md)
   before debugging: most new scenes fail in a way an earlier one did.
 

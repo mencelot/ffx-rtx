@@ -66,6 +66,7 @@ The game keeps running unmodified.
 | [docs/status.md](docs/status.md) | What is tested, known gaps, performance |
 | [REMIX-BUGS.md](REMIX-BUGS.md) | Two Remix runtime crashes, analysed, with workarounds |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to contribute |
+| [LICENSE](LICENSE) | MIT |
 | [CLAUDE.md](CLAUDE.md) | Orientation for contributors working with Claude Code or another coding agent |
 | [docs/notes-index.md](docs/notes-index.md) | What the numbered notes in code comments refer to |
 
@@ -128,7 +129,10 @@ The ignore file is an allow-list so that none of these can be committed by accid
 
 ## Licence
 
-No licence has been chosen yet. Until one is added, all rights are reserved.
+MIT. See [LICENSE](LICENSE).
+
+The licence covers this project's own code and documents. It does not cover the game, its assets, or the RTX Remix
+runtime, none of which are in this repository.
 
 FINAL FANTASY is a trademark of SQUARE ENIX. RTX Remix is a product of NVIDIA. This project is not affiliated with
 or endorsed by either.

@@ -75,7 +75,6 @@ Observations from play on an RTX 5080, not benchmarks.
 
 ## Not decided
 
-- A licence.
 - Whether the two runtime bugs are reported upstream.
 - Whether the real look becomes the default, and whether compare mode shows the 2D layer on the Remix side by
   default.
