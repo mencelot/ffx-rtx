@@ -159,8 +159,9 @@ static float g_sunAuto = 0.0f, g_sunAngle = 2.0f, g_sunMinElev = 8.0f, g_sunClea
 // least squares fit of the static scenery's vertex colour brightness against the surface normal, taken once per scene (Renderer::SunFit).
 // --sun-fit k: its strength in the units of --sun-auto (0 = off). By picture 0.1 about doubles a beach lit by its sky alone; 0.5 and up wash out
 // under the fixed exposure (replays 12 Dec 2026: mean 73 without, 145 at 0.1, 157 at 0.25, 174 at 1). --sun-night x: no such sun when the sky's mean
-// level (linear, upper half) is below x.
-static float g_sunFit = 0.1f, g_sunNight = 0.04f, g_sunFitMinElev = 30.0f, g_sunFitMaxElev = 80.0f; static bool g_sunFitOn = false;
+// level (linear, upper half) is below x. --sun-fit-warm w: its colour, from white (0) through the warm white 1.00 0.96 0.88 (1, the default)
+// to a deeper yellow (2.5 = 1.00 0.90 0.70); the brightness of the sky on that side is kept.
+static float g_sunFit = 0.1f, g_sunFitWarm = 1.0f, g_sunNight = 0.04f, g_sunFitMinElev = 30.0f, g_sunFitMaxElev = 80.0f; static bool g_sunFitOn = false;
 static float g_sunFitDir[3] = {0.35f, 0.80f, 0.49f}; static uint64_t g_sunFitKey = 0; static float g_sunLevel = 0; static int g_sunKind = 0;
 static int g_fxUnlit = 1;             // --fx-unlit 0|1 (default 1 since 12 Dec 2026): additive effect sprites take no light (metallic 1: no diffuse
                                       // albedo; emission unchanged). Remix lights blended sprites from its volumetric light, so a real sun behind a
@@ -2708,7 +2709,7 @@ struct Lights {
     void ClearSun() { if (sunHandle) rx.DestroyLight(sunHandle); sunHandle = nullptr; sunKey = 0; }
     void UpdateSun() {   // see g_sunAuto
         if (g_sunAuto <= 0 || !g_sunShOn) { if (sunHandle) ClearSun(); return; }
-        const uint64_t key = (g_sunShKey | 1) ^ (g_sunFitOn ? g_sunFitKey * 0x9E3779B97F4A7C15ULL : 0) ^ ((uint64_t)lroundf(g_sunFit * 256) << 40) ^ ((uint64_t)lroundf(g_sunNight * 4096) << 20) ^ ((uint64_t)lroundf(g_sunVol * 64) << 54);
+        const uint64_t key = (g_sunShKey | 1) ^ (g_sunFitOn ? g_sunFitKey * 0x9E3779B97F4A7C15ULL : 0) ^ ((uint64_t)lroundf(g_sunFit * 256) << 40) ^ ((uint64_t)lroundf(g_sunNight * 4096) << 20) ^ ((uint64_t)lroundf(g_sunVol * 64) << 54) ^ ((uint64_t)lroundf(g_sunFitWarm * 64) << 30);
         if (sunKey == key) return;
         ClearSun(); sunKey = key;
         auto lum = [](const float* c) { return 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2]; };
@@ -2732,7 +2733,7 @@ struct Lights {
         }
         float keep[9][3], e[3]; memcpy(keep, g_domeSh, sizeof(keep)); memcpy(g_domeSh, g_sunSh, sizeof(keep)); DomeIrr(d, e); memcpy(g_domeSh, keep, sizeof(keep));
         { const float el = lum(e); for (float& v : e) v = std::max(0.0f, el + (v - el) * g_sunSat);
-          if (!fromSky) { const float warm[3] = {1.00f, 0.96f, 0.88f}; for (int k = 0; k < 3; k++) e[k] = el * warm[k]; } }   // the sky's level on that side, as sunlight
+          if (!fromSky) { const float warm[3] = {1.00f, 0.96f, 0.88f}; for (int k = 0; k < 3; k++) e[k] = el * std::max(0.0f, 1.0f + (warm[k] - 1.0f) * g_sunFitWarm); } }   // the sky's level on that side, as sunlight
         remixapi_LightInfoDistantEXT dl{}; dl.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_DISTANT_EXT;
         dl.direction = {-d[0], -d[1], -d[2]}; dl.angularDiameterDegrees = g_sunAngle; dl.volumetricRadianceScale = g_sunVol;
         float sa = sinf(g_sunAngle * 0.5f / 57.29578f), g = strength * g_lightScale / (sa * sa);
@@ -2973,7 +2974,7 @@ struct LiveConf {
     static std::string Trim(const std::string& s) { size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n"); return a == std::string::npos ? std::string() : s.substr(a, b - a + 1); }
     void Set(const std::string& k, const std::string& v, int& n) {
         static const struct { const char* name; float* v; } tab[] = {
-            {"beam-lights", &g_beamLights}, {"beam-cone", &g_beamCone}, {"beam-soft", &g_beamSoft}, {"beam-radius", &g_beamRadius}, {"beam-vol", &g_beamVol}, {"beam-keep-cones", &g_beamKeepCones}, {"sun-fit", &g_sunFit}, {"sun-night", &g_sunNight}, {"sun-vol", &g_sunVol},
+            {"beam-lights", &g_beamLights}, {"beam-cone", &g_beamCone}, {"beam-soft", &g_beamSoft}, {"beam-radius", &g_beamRadius}, {"beam-vol", &g_beamVol}, {"beam-keep-cones", &g_beamKeepCones}, {"sun-fit", &g_sunFit}, {"sun-fit-warm", &g_sunFitWarm}, {"sun-night", &g_sunNight}, {"sun-vol", &g_sunVol},
             {"fx-lights", &g_fxLights}, {"fx-light-cap", &g_fxLightCap}, {"fx-light-radius", &g_fxLightRadius} };   // fx-lights from 0: only for effects made afterwards
         if (k.rfind("rtx.", 0) == 0) { if (rx.SetConfigVariable) { rx.SetConfigVariable(k.c_str(), v.c_str()); n++; } }
         else if (k.rfind("host.", 0) == 0) { for (auto& e : tab) if (k.substr(5) == e.name) { *e.v = (float)atof(v.c_str()); n++; } }
@@ -3133,6 +3134,7 @@ int main(int argc, char** argv) {
             continue; }
         if (a == "--sun-auto" && i + 1 < argc) { g_sunAuto = (float)atof(argv[++i]); continue; }
         if (a == "--sun-fit" && i + 1 < argc) { g_sunFit = (float)atof(argv[++i]); continue; }
+        if (a == "--sun-fit-warm" && i + 1 < argc) { g_sunFitWarm = (float)atof(argv[++i]); continue; }
         if (a == "--sun-night" && i + 1 < argc) { g_sunNight = (float)atof(argv[++i]); continue; }
         if (a == "--sun-angle" && i + 1 < argc) { g_sunAngle = (float)atof(argv[++i]); continue; }
         if (a == "--sun-min-elev" && i + 1 < argc) { g_sunMinElev = (float)atof(argv[++i]); continue; }

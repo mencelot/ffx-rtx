@@ -74,7 +74,9 @@ real lights on surfaces that respond to light. The painted look stays as the ref
   round has no sun in it.
 - **From the painted light** (`--sun-fit`): a daytime sky without a bright side still gets a sun. Its direction is
   a least-squares fit of the static scenery's vertex colour brightness against the surface normal, once per scene,
-  with the elevation kept between 30 and 80 degrees.
+  with the elevation kept between 30 and 80 degrees. Its colour is a warm white, not the sky's:
+  `--sun-fit-warm` goes from white (0) through the default (1 = 1.00 0.96 0.88) to a deeper yellow. Both numbers
+  can be changed live (`host.sun-fit`, `host.sun-fit-warm`).
 - **Night gets no sun.** Night is a dome whose upper half has a mean linear level under `--sun-night` (0.04).
 - The sun takes no part in the volumetric light (`--sun-vol 0`), or it lays a veil over any scene with haze on.
 - Strength is chosen by picture; under the fixed exposure the response is strongly compressed.

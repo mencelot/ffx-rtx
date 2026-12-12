@@ -83,7 +83,9 @@ Observations from play on an RTX 5080, not benchmarks.
   should show on the Remix side. Not built: `uiDual=1` shows all of the 2D layer or none, so text and the minimap
   come with the menus.
 
+- The two runtime bugs are not reported upstream for now (13 December).
+
 ## Not decided
 
-- Whether the two runtime bugs are reported upstream.
 - Whether the real look becomes the default.
+- Sun strength and colour.
