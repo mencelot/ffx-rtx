@@ -1103,7 +1103,7 @@ struct Renderer {
         insts.resize(kept);
         if (dropped && nBeamDropLog < 4) { nBeamDropLog++; Log("beam lights: %zu of the game's beam shapes left out (cones and cores along the lamps' lines)", dropped); }
     }
-    int nBeamDropLog = 0;
+    int nBeamDropLog = 0, nSkyEntryLog = 0, nSkyStateLog = 0, skyStatePrev = -1;
     struct Cached { FxEmit emit; FxBeam beam; remixapi_MeshHandle mesh = nullptr; bool sky = false, fxBaked = false; std::vector<float> skyPts; remixapi_LightHandle dome = nullptr; };   // skyPts: world positions (fog stop)
     float skyNear = 1e30f;   // this frame: distance from the camera to the nearest sky vertex
     bool fxLastBaked = false;          // MakeFxMesh: the mesh it returned is baked (hue in the vertex colour)
@@ -2248,7 +2248,10 @@ struct Renderer {
                 if (skyDome1Key && !fx && !d.r.blendEnable && PsHash(d) == 0xf4ee4b33991208dbULL) key = Fnv(&skyDome1Key, 8, key);
                 if (g_domeShOn && g_vcDome > 0 && !fx && PsHash(d) != 0xf4ee4b33991208dbULL) { uint64_t q = g_domeShKey + (uint64_t)lroundf(g_vcDome * 4096); key = Fnv(&q, 8, key); }   // the residual holds the dome's light
                 const uint64_t baseKey = key; const bool sky2 = !fx && (!d.r.blendEnable || &d == skyBlendDome) && SkyKind(PsHash(d)) == 2;
-                if (sky2 && skyBase.count(baseKey)) key = SkyKey2(baseKey);
+                // The blended dome has its own entry whenever it is this frame's dome: the deck draws an opaque dome on some frames and only
+                // the blended one on others. Under the plain key the blended draw is cached as a layer (no dome) from a frame with both,
+                // and that entry then hid the sky for as long as the opaque dome stayed away (seen live 12 Dec 2026: flat grey sky in turns).
+                if (sky2 && (skyBase.count(baseKey) || &d == skyBlendDome)) key = SkyKey2(baseKey);
                 auto it = cache.find(key);
                 if (it == cache.end()) {
                     if (const char* err = BuildVerts(sc, d, m, verts, idx)) { skipReasons[err]++; lastSkip++; continue; }
@@ -2258,6 +2261,8 @@ struct Renderer {
                     if (c.sky && sky2 && g_skyBake && !skyBase.count(baseKey)) { skyBase[baseKey] = true; key = SkyKey2(baseKey); }
                     if (c.sky && sky2 && g_skyBake && g_skyDome) c.dome = BakeSkyDome(d);
                     if (c.sky && !skyOpaque1.empty() && !fx && !d.r.blendEnable && SkyKind(PsHash(d)) == 1) c.dome = BakeSkyDome(d);
+                    if (c.sky && nSkyEntryLog < 24) { nSkyEntryLog++; Log("sky sized draw seq %u ps %016llx blend %d: new cache entry %016llx (base %016llx), this frame's blended dome %d, dome light %s; fog %s limit %.3f, layer key %016llx",
+                        d.r.seq, (unsigned long long)PsHash(d), (int)d.r.blendEnable, (unsigned long long)key, (unsigned long long)baseKey, (int)(&d == skyBlendDome), c.dome ? "yes" : "no", fog.have ? "yes" : "no", fog.limit, (unsigned long long)skyLayerKey); }
                     remixapi_MaterialHandle skyMat = (c.sky && !c.dome) ? BakeSky(d, verts, idx, m.tex, m.xf) : nullptr;
                     if (c.sky && !c.dome) { c.skyPts.reserve(verts.size() * 3); for (const auto& v : verts) for (int r = 0; r < 3; r++) c.skyPts.push_back(m.xf[r * 4] * v.position[0] + m.xf[r * 4 + 1] * v.position[1] + m.xf[r * 4 + 2] * v.position[2] + m.xf[r * 4 + 3]); }
                     if (fx) FxBackground(verts, m.xf);
@@ -2318,6 +2323,12 @@ struct Renderer {
             insts.push_back(in);
         }
         DropBeamParts();
+        if (haveCam && insts.size() > 8) {   // diagnostic (12 Dec 2026): the deck's sky dome came and went in the live game
+            const int now = domeNow ? 1 : 0;
+            if (now != skyStatePrev && nSkyStateLog < 40) { nSkyStateLog++; Log("sky state: dome light %s (blended dome draw %s, fog %s limit %.3f colour %.3f %.3f %.3f, %zu layers, layer key %016llx, %zu draws)", now ? "on" : "OFF",
+                skyBlendDome ? "found" : "none", fog.have ? "yes" : "no", fog.limit, fog.color[0], fog.color[1], fog.color[2], skyLayers.size(), (unsigned long long)skyLayerKey, draws.size()); }
+            skyStatePrev = now;
+        }
         placeholder = !haveCam || PlaceholderCamera();
         uiOnly = !haveCam && !ui.empty();
         if (haveCam && placeholder) OverlayCamera();
