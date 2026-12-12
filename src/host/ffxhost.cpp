@@ -135,6 +135,18 @@ static float g_vcGamma = 1.0f;      // --vc-gamma g: residual^g (2.2 darkened ro
 static float g_vcDome = 1.0f;        // --vc-dome k: share of the dome's light the residual accounts for (0 = none); kind 1 sky only
 static float g_vcModel = 1.0f;       // --vc-model k: scale of the lights.ini model (ambient + key fit) in the residual
 static bool g_domeShOn = false; static float g_domeSh[9][3]; static uint64_t g_domeShKey = 0;
+// --sun-auto k: a real sun taken from the scene's own sky (12 Dec 2026). The dome bake's spherical harmonics say where most
+// of the sky's light comes from: band 1, less the share an evenly bright upper half would have (0.866 x band 0 on y),
+// so an even sky gives no direction and a sunset points at its bright side. A distant light from there adds k x what the
+// sky alone puts on a surface facing it, in the sky's colour on that side. No sky dome (indoors) or no clear side: no sun.
+// --sun-angle deg: its width (soft shadows); --sun-min-elev deg: lowest height above the horizon.
+// --look real: relit + this sun + lights-real.ini + the PBR maps of ..\pbr\dds-all + specular on (the game's own look has none).
+static float g_sunAuto = 0.0f, g_sunAngle = 2.0f, g_sunMinElev = 8.0f, g_sunClear = 0.12f; static bool g_sunShOn = false; static float g_sunSh[9][3]; static uint64_t g_sunShKey = 0;
+static int g_fxUnlit = 1;             // --fx-unlit 0|1 (default 1 since 12 Dec 2026): additive effect sprites take no light (metallic 1: no diffuse
+                                      // albedo; emission unchanged). Remix lights blended sprites from its volumetric light, so a real sun behind a
+                                      // sprite lit its whole quad: square flares and pyreflies (NOTES 57)
+static float g_sunVol = 1.0f;         // --sun-vol k: the sky sun's share in Remix's volumetric light (which also lights blended sprites)
+static int g_specular = 0;           // --specular 1: Remix's specular reflections on (rtx.conf turns them off for the game's flat look, NOTES 24)
 static void DomeIrr(const float n[3], float e[3]) {
     const float x = n[0], y = n[1], z = n[2];
     const float b[9] = {0.282095f, 0.488603f * y, 0.488603f * z, 0.488603f * x, 1.092548f * x * y, 1.092548f * y * z, 0.315392f * (3 * z * z - 1), 1.092548f * x * z, 0.546274f * (x * x - y * y)};
@@ -1152,6 +1164,7 @@ struct Renderer {
     // distant fill light and the scenery went dark (sph1); a dome light casts no shadow and takes no fog.
     remixapi_LightHandle domeNow = nullptr; std::vector<remixapi_LightHandle> skyDomes; std::map<uint64_t, remixapi_LightHandle> skyDomeOf;
     std::map<uint64_t, std::array<float, 27>> domeShOf; std::map<remixapi_LightHandle, uint64_t> domeHashOf;
+    std::map<uint64_t, std::array<float, 27>> sunShOf;   // every dome bake's harmonics (both sky kinds), for --sun-auto
     remixapi_LightHandle BakeSkyDome(const Draw& d) {
         if (!haveCam || d.psCb.size() < 67 * 16) return nullptr;
         const float O[3] = {cam.position.x, cam.position.y, cam.position.z};
@@ -1232,6 +1245,9 @@ struct Renderer {
         }
         t.mips = (uint32_t)t.subs.size();
         uint64_t hsh = Fnv(t.data.data(), t.data.size(), 0xd03eULL + W);
+        { const float rad2 = g_skyBakeGain * g_skyDomeGain * (kind == 1 ? g_skyDome1Gain : 1.0f); std::array<float, 27> s2;
+          for (int i = 0; i < 9; i++) for (int k = 0; k < 3; k++) s2[i * 3 + k] = (float)sh[i][k] * rad2;
+          sunShOf[hsh] = s2; }
         if (kind == 1) {
             const float rad = g_skyBakeGain * g_skyDomeGain * g_skyDome1Gain; std::array<float, 27> s;
             for (int i = 0; i < 9; i++) for (int k = 0; k < 3; k++) s[i * 3 + k] = (float)sh[i][k] * rad;
@@ -1506,7 +1522,7 @@ struct Renderer {
         op.alphaTestType = alphaRef > 0 ? 6 : 7; op.alphaReferenceValue = (uint8_t)alphaRef;   // 6 = greater or equal, 7 = always
         if (mode & 1) { op.blendType_hasvalue = 1; op.blendType_value = 0; }
         if (mode & 2) { op.albedoConstant = {0, 0, 0}; op.roughnessConstant = 1; }
-        if (mode & 4) { op.blendType_hasvalue = 1; op.blendType_value = 1; }   // AlphaEmissive: dst + src * alpha (additive light)
+        if (mode & 4) { op.blendType_hasvalue = 1; op.blendType_value = 1; if (g_fxUnlit && !(mode & 8)) { op.metallicConstant = 1; op.roughnessConstant = 1; } }   // AlphaEmissive: dst + src * alpha (additive light)
         op.enableDlssControlMask = 1; op.dlssControlMaskIntensity = 1; op.dlssControlMaskToneStrength = 0.3f; op.dlssControlMaskStructuralStrength = 0.7f;
         remixapi_MaterialInfo mi{}; mi.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO; mi.pNext = &op;
         int mk = key.second; mi.hash = Fnv(&mk, sizeof(mk), tf->hash ? tf->hash : 0xFF0000ULL + texId);   // content based: stable across runs
@@ -1898,7 +1914,7 @@ struct Renderer {
     // Turn a frame's draws into instances. Previous frame's skinned meshes are retired (destroyed after the next Present).
     void BuildFrame(const std::vector<Draw>& draws) {
         for (auto h : transient) retired.push_back(h);
-        transient.clear(); insts.clear(); haveCam = false; uiOnly = false; placeholder = false; haveChr = false; skyNear = 1e30f; domeNow = nullptr;
+        transient.clear(); insts.clear(); haveCam = false; uiOnly = false; placeholder = false; haveChr = false; skyNear = 1e30f; domeNow = nullptr; g_sunShOn = false;
         for (const Draw& d : draws)
             if (IsChrLit(PsHash(d)) && d.psCb.size() >= 421 * 16) {
                 const float* cb = reinterpret_cast<const float*>(d.psCb.data());
@@ -2000,6 +2016,8 @@ struct Renderer {
                 if (it->second.dome) {   // the sky is a dome light: no mesh
                     domeNow = it->second.dome; lastSky++;
                     auto hq = domeHashOf.find(domeNow); auto sq = hq != domeHashOf.end() ? domeShOf.find(hq->second) : domeShOf.end();
+                    { auto s2 = hq != domeHashOf.end() ? sunShOf.find(hq->second) : sunShOf.end();
+                      if (s2 != sunShOf.end()) { memcpy(g_sunSh, s2->second.data(), sizeof(g_sunSh)); g_sunShOn = true; g_sunShKey = hq->second; } }
                     if (sq != domeShOf.end() && SkyKind(PsHash(d)) == 1) { memcpy(g_domeSh, sq->second.data(), sizeof(g_domeSh)); g_domeShOn = true; g_domeShKey = hq->second | 1; }
                     continue;
                 }
@@ -2289,7 +2307,29 @@ struct Lights {
     float chrScale = 0; int chrCount = 3; float chrAngle = 1.0f; std::vector<remixapi_LightHandle> chrHandles; float chrLast[18] = {}; bool chrValid = false;
     Lights(remixapi_Interface& r, const std::wstring& p) : rx(r), path(p) {}
     void ClearChr() { for (auto h : chrHandles) rx.DestroyLight(h); chrHandles.clear(); chrValid = false; }
-    void Clear() { for (auto h : handles) rx.DestroyLight(h); handles.clear(); ClearChr(); }
+    remixapi_LightHandle sunHandle = nullptr; uint64_t sunKey = 0;
+    void ClearSun() { if (sunHandle) rx.DestroyLight(sunHandle); sunHandle = nullptr; sunKey = 0; }
+    void UpdateSun() {   // see g_sunAuto
+        if (g_sunAuto <= 0 || !g_sunShOn) { if (sunHandle) ClearSun(); return; }
+        if (sunKey == (g_sunShKey | 1)) return;
+        ClearSun(); sunKey = g_sunShKey | 1;
+        auto lum = [](const float* c) { return 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2]; };
+        const float l0 = lum(g_sunSh[0]); float d[3] = {lum(g_sunSh[3]), lum(g_sunSh[1]) - 0.866f * l0, lum(g_sunSh[2])};
+        float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        if (l0 <= 0 || len < g_sunClear * l0) { Log("lights: sun from the sky: no clear bright side (%.3f of the sky's level), no sun", l0 > 0 ? len / l0 : 0.0f); return; }
+        for (float& v : d) v /= len;
+        const float minY = sinf(g_sunMinElev / 57.29578f);
+        if (d[1] < minY) { float hl = sqrtf(d[0] * d[0] + d[2] * d[2]); if (hl > 1e-5f) { float k = sqrtf(1 - minY * minY) / hl; d[0] *= k; d[2] *= k; } else d[0] = sqrtf(1 - minY * minY); d[1] = minY; }
+        float keep[9][3], e[3]; memcpy(keep, g_domeSh, sizeof(keep)); memcpy(g_domeSh, g_sunSh, sizeof(keep)); DomeIrr(d, e); memcpy(g_domeSh, keep, sizeof(keep));
+        remixapi_LightInfoDistantEXT dl{}; dl.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_DISTANT_EXT;
+        dl.direction = {-d[0], -d[1], -d[2]}; dl.angularDiameterDegrees = g_sunAngle; dl.volumetricRadianceScale = g_sunVol;
+        float sa = sinf(g_sunAngle * 0.5f / 57.29578f), g = g_sunAuto * g_lightScale / (sa * sa);
+        remixapi_LightInfo li{}; li.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO; li.hash = 0x5C17000ULL ^ g_sunShKey; li.pNext = &dl;
+        li.radiance = {e[0] * g, e[1] * g, e[2] * g};
+        if (rx.CreateLight(&li, &sunHandle) != REMIXAPI_ERROR_CODE_SUCCESS) sunHandle = nullptr;
+        Log("lights: sun from the sky: light comes from (%.2f %.2f %.2f), %.1f deg up, colour %.3f %.3f %.3f x %.2f, clear side %.2f", d[0], d[1], d[2], asinf(d[1]) * 57.29578f, e[0], e[1], e[2], g_sunAuto, len / l0);
+    }
+    void Clear() { for (auto h : handles) rx.DestroyLight(h); handles.clear(); ClearChr(); ClearSun(); }
     void UpdateChr(const float* set) {   // set: 3 x (dir[3], colour[3]); nullptr = keep the last
         if (g_chrLight) { if (!chrHandles.empty()) ClearChr(); return; }   // the characters carry their light themselves
         if (!set) return;   // no character lights in this frame (boot logos, menus): keep the last. Without this a live run in the relit look
@@ -2356,7 +2396,7 @@ struct Lights {
         fclose(f);
         Log("lights: loaded %d from lights.ini (%d bad lines)", n, bad);
     }
-    void Draw() { for (auto h : handles) rx.DrawLightInstance(h); for (auto h : chrHandles) rx.DrawLightInstance(h); }
+    void Draw() { for (auto h : handles) rx.DrawLightInstance(h); for (auto h : chrHandles) rx.DrawLightInstance(h); if (sunHandle) rx.DrawLightInstance(sunHandle); }
 };
 
 // ------------------------------------------------------------------ pipe (live)
@@ -2643,7 +2683,16 @@ int main(int argc, char** argv) {
         if (a == "--chr-hair-cull" && i + 1 < argc) { g_chrHairCull = atoi(argv[++i]); continue; }
         if (a == "--chr-cutout" && i + 1 < argc) { g_chrCutout = atoi(argv[++i]); continue; }
         if (a == "--chr-light-max" && i + 1 < argc) { g_chrLightMax = (float)atof(argv[++i]); continue; }
-        if (a == "--look" && i + 1 < argc) { ApplyLook(std::string(argv[++i]) == "painted"); continue; }
+        if (a == "--look" && i + 1 < argc) { std::string v = argv[++i]; ApplyLook(v == "painted");
+            if (v == "real") { g_sunAuto = 1.5f; g_specular = 2; g_lightsFile = L"lights-real.ini"; g_pbrDir = L"..\\pbr\\dds-all"; }
+            continue; }
+        if (a == "--sun-auto" && i + 1 < argc) { g_sunAuto = (float)atof(argv[++i]); continue; }
+        if (a == "--sun-angle" && i + 1 < argc) { g_sunAngle = (float)atof(argv[++i]); continue; }
+        if (a == "--sun-min-elev" && i + 1 < argc) { g_sunMinElev = (float)atof(argv[++i]); continue; }
+        if (a == "--sun-clear" && i + 1 < argc) { g_sunClear = (float)atof(argv[++i]); continue; }
+        if (a == "--specular" && i + 1 < argc) { g_specular = atoi(argv[++i]); continue; }
+        if (a == "--fx-unlit" && i + 1 < argc) { g_fxUnlit = atoi(argv[++i]); continue; }
+        if (a == "--sun-vol" && i + 1 < argc) { g_sunVol = (float)atof(argv[++i]); continue; }
         if (a == "--capture" && i + 1 < argc) capPath = argv[++i];
         else if (a == "--live") live = true;
         else if (a == "--window" && i + 1 < argc) sscanf(argv[++i], "%dx%d", &winW, &winH);   // e.g. 1920x1080
@@ -2834,6 +2883,10 @@ int main(int argc, char** argv) {
     if (!g_testUi.empty()) Log("test-ui %s: %s", g_testUi.c_str(), uiLayer.LoadFile(g_testUi.c_str()) ? "loaded" : "FAILED");
 
     Renderer rd(rx, sc, runDir);
+    if (g_specular && rx.SetConfigVariable) {   // 1: all specular; 2: reflections only (no direct highlight of the lights: a low sun glares white off flat ground, 12 Dec 2026)
+        if (g_specular == 1) rx.SetConfigVariable("rtx.compositePrimaryDirectSpecular", "True");
+        rx.SetConfigVariable("rtx.compositePrimaryIndirectSpecular", "True"); rx.SetConfigVariable("rtx.compositeSecondaryCombinedSpecular", "True");
+    }
     Lights lights(rx, g_lightsFile.size() > 1 && g_lightsFile[1] == L':' ? g_lightsFile : runDir + L"\\" + g_lightsFile);
     lights.Poll(Now());   // before the first BuildFrame: the residual uses the sphere lights
     Fade fade(rx, runDir + L"\\rtx.conf");
@@ -2868,7 +2921,7 @@ int main(int argc, char** argv) {
                 else if (!tBlack && (wasBlack || frame % g_testChurn == 0)) rd.BuildFrame(capDraws);
                 wasBlack = tBlack;
             }
-            lights.Poll(Now()); lights.UpdateChr(rd.haveChr ? rd.chrSet : nullptr); if (!rd.uiOnly && !tBlack) lights.Draw();
+            lights.Poll(Now()); lights.UpdateChr(rd.haveChr ? rd.chrSet : nullptr); lights.UpdateSun(); if (!rd.uiOnly && !tBlack) lights.Draw();
             if (!tNoCam) errs += rd.Submit(tBlack);
             if (!tNoCam && !tBlack && rd.haveCam && !rd.placeholder && !rd.uiOnly) uiLayer.FogDraw(rx, rd.cam, rd.fog, rd.skyNear);
             if (!tNoCam) uiLayer.Draw(hwnd);
@@ -2934,7 +2987,7 @@ int main(int argc, char** argv) {
                 haveReady = false; framesShown++;
             }
             bool black = fade.Black();   // fully faded out: exposure alone leaves a faint image
-            lights.Poll(Now()); lights.UpdateChr(rd.haveChr ? rd.chrSet : nullptr); if (g_lightsAlways || (!black && !rd.uiOnly)) lights.Draw();   // scene lights only with a 3D pass
+            lights.Poll(Now()); lights.UpdateChr(rd.haveChr ? rd.chrSet : nullptr); lights.UpdateSun(); if (g_lightsAlways || (!black && !rd.uiOnly)) lights.Draw();   // scene lights only with a 3D pass
             errs += rd.Submit(black);
             if (!black && rd.haveCam && !rd.placeholder && !rd.uiOnly) uiLayer.FogDraw(rx, rd.cam, rd.fog, rd.skyNear);
             if (black && g_blackUnder && rd.haveCam) uiLayer.Black(hwnd);
