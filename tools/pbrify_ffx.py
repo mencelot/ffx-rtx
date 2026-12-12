@@ -1,6 +1,10 @@
 """Normal and roughness maps for exported textures with Kim2091's PBRify Remix models (CC0).
 
-    <python with CUDA torch and spandrel> pbrify_ffx.py <PBRify Models dir> <src dir with <hash>.png> <out dir> [hashes ... | @list.tsv]
+    <python with CUDA torch and spandrel> pbrify_ffx.py <PBRify Models dir> <src dir with <hash>.png> <out dir> [--upscale-below N] [hashes ... | @list.tsv]
+
+--upscale-below N (default 1024): textures whose longer side is under N are upscaled 4x first. 1024 costs about 20 s for a
+512 texture (maps made at 2048, reduced to 1024) and would take days for all 15,822; 512 makes the maps of 512 textures at
+their own size and is what the full run uses (12 Dec 2026).
 
 Writes <hash>_normal_dx.png (DirectX tangent space) and <hash>_roughness.png into <out dir>, as PBRify's chain names
 them. Differences from the chain, for this game's textures:
@@ -21,6 +25,8 @@ PAD, TILE, OVERLAP = 32, 1024, 64
 
 def main():
     models, src_dir, out_dir, names = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+    below = 1024
+    if names and names[0] == '--upscale-below': below, names = int(names[1]), names[2:]
     os.makedirs(out_dir, exist_ok=True)
     if names and names[0].startswith('@'):   # @file: hashes in the first column, in the order to work through (a header line 'hash' is skipped)
         names = [l.split('\t')[0].strip() for l in open(names[0][1:], encoding='utf-8') if l.strip() and not l.startswith('hash')]
@@ -84,7 +90,7 @@ def main():
         try:
             src = Image.open(os.path.join(src_dir, name + '.png')).convert('RGB')
             a = np.asarray(src, dtype=np.float32) / 255.0
-            upscaled = max(src.size) < 1024
+            upscaled = max(src.size) < below
             if upscaled:
                 a = run(up, a)
             n = run(nm, a) * 2 - 1
