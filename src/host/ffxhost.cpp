@@ -154,8 +154,8 @@ static bool g_domeShOn = false; static float g_domeSh[9][3]; static uint64_t g_d
 // --sun-angle deg: its width (soft shadows); --sun-min-elev deg: lowest height above the horizon.
 // --look real: relit + this sun + lights-real.ini + the PBR maps of ..\pbr\dds-all + specular on (the game's own look has none).
 static float g_sunAuto = 0.0f, g_sunAngle = 2.0f, g_sunMinElev = 8.0f, g_sunClear = 0.12f, g_sunSide = 0.25f; static bool g_sunShOn = false; static float g_sunSh[9][3]; static uint64_t g_sunShKey = 0;
-// A daytime sky without a bright side (Besaid: blue above a ring of clouds; an underwater backdrop) still gets a sun (the user, 12 Dec 2026:
-// "everything must have a real sun unless its night time"). Its direction comes from the light the artists painted into the scenery: a
+// A daytime sky without a bright side (Besaid: blue above a ring of clouds; an underwater backdrop) still gets a sun (project rule, 12 Dec 2026:
+// every daytime scene has a real sun, night scenes have none). Its direction comes from the light the artists painted into the scenery: a
 // least squares fit of the static scenery's vertex colour brightness against the surface normal, taken once per scene (Renderer::SunFit).
 // --sun-fit k: its strength in the units of --sun-auto (0 = off). By picture 0.1 about doubles a beach lit by its sky alone; 0.5 and up wash out
 // under the fixed exposure (replays 12 Dec 2026: mean 73 without, 145 at 0.1, 157 at 0.25, 174 at 1). --sun-night x: no such sun when the sky's mean
@@ -1090,8 +1090,8 @@ struct Renderer {
         for (int r = 0; r < 3; r++) { w.apex[r] = xf[r * 4] * e.apex[0] + xf[r * 4 + 1] * e.apex[1] + xf[r * 4 + 2] * e.apex[2] + xf[r * 4 + 3]; w.dir[r] = xf[r * 4] * e.dir[0] + xf[r * 4 + 1] * e.dir[1] + xf[r * 4 + 2] * e.dir[2]; l += w.dir[r] * w.dir[r]; }
         l = sqrtf(l); if (!(l > 1e-6f)) return 0; for (float& x : w.dir) x /= l; w.len *= l; w.r0 *= l; w.r1 *= l; fxBeams.push_back(w); return (int)fxBeams.size();
     }
-    // The real lights replace the game's fake shafts (the user, 12 Dec 2026: "ditch the games original asset ... keep only our own real
-    // lights"): leave out every beam part that lies along a lamp's line. Parts of a cylinder have no narrow end, so the test uses the
+    // The real lights replace the game's fake shafts (decided 12 Dec 2026: where a real light stands in for a beam, the game's
+    // painted shape goes): leave out every beam part that lies along a lamp's line. Parts of a cylinder have no narrow end, so the test uses the
     // part's middle and takes either direction.
     void DropBeamParts() {
         if (!(g_beamLights > 0) || g_beamKeepCones > 0 || fxBeams.empty()) return;

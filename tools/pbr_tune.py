@@ -9,7 +9,7 @@ PBRify alone gives nearly the same roughness for everything and no metal (found 
 here), so the level comes from the material: <pbr/all>/classes.tsv (tools/tex_classes.py). A texture not classified yet
 gets neutral values by its folder and is redone when its class arrives: <dds dir>/state.tsv records what each texture
 was made from. Materials that are not a physical surface (backdrop, effect) and water surfaces get no maps.
-The values are a starting point taken from the OpenKeeper round (C:\\ok\\pbr\\materials-work\\README.txt) and meant to be
+The values are a starting point taken from an earlier project of the same kind and meant to be
 tuned by eye under real light."""
 import sys, os, struct, pathlib, time
 from multiprocessing import Pool

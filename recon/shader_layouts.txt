@@ -200,4 +200,4 @@ files: 793 blobs: 12607 types: {'ps_4_0': 8649, 'vs_4_0': 3958}
   vfxzwriteshader                          x4    POSITION0 NORMAL0 COLOR0 TEXCOORD0
   video                                    x1    POSITION0 TEXCOORD0
 
-scene struct -> C:\Program Files (x86)\Steam\steamapps\common\FINAL FANTASY FFX&FFX-2 HD Remaster\ffx-rtx\recon\shaders\scene_struct.txt
+scene struct -> recon\shaders\scene_struct.txt

@@ -1,6 +1,6 @@
 """Play the path-traced game: ffxhost.exe --live shows the picture, the game is cold-launched behind it as the source.
    python show.py [--fullscreen] [--window 1920x1080] [--host-args "..."]
-Default (11 Dec 2026, the user: fullscreen leaves no way to type elsewhere): a 1920x1080 window in play mode (--play):
+Default (since 11 Dec 2026: fullscreen leaves no way to type elsewhere): a 1920x1080 window in play mode (--play):
 click the picture or Alt+Tab to it and the keys go to the game; click another window and the picture drops behind it.
 --fullscreen: borderless over the whole primary monitor (4K here), topmost, never takes the focus.
 FFX keys: arrows move, C confirm, X cancel; Enter is unbound; Esc is the pause menu. Alt+F4 (or the picture's X) closes
@@ -23,8 +23,8 @@ def screen_size():
 def set_game_display(w, h, mode):
     """The game's own display settings, as its launcher's SETTING window writes them (GameSetting.ini): Resolution=W*H,
     ScreenMode=SM_WINDOW | SM_BORDERLESS | SM_FULLSCREEN, Quality=VQ_HIGH. A fullscreen run sets the game itself to the
-    monitor's size, borderless (12 Dec 2026, the user: the base game runs at full fidelity and Remix draws over it, as in
-    their other Remix games). Resizing the game's window while it runs makes it rebuild its picture at the new size, which
+    monitor's size, borderless (12 Dec 2026: the base game runs at full fidelity and Remix draws over it, as
+    in any other Remix game). Resizing the game's window while it runs makes it rebuild its picture at the new size, which
     the hook does not follow (11 Dec 2026: 0 instances until it was put back)."""
     try:
         t = GAME_INI.read_text(); new = t
@@ -44,7 +44,7 @@ def launcher_pids():
 
 def close_new_launchers(before, wait=6.0):
     """FFX.exe starts its launcher again when it exits by itself (Alt+F4, quit): close the copies that were not there
-    before this run (12 Dec 2026, the user: "when i exit the game its menu comes up")."""
+    before this run (12 Dec 2026: otherwise its menu comes up after every exit)."""
     t0 = time.time(); closed = set()
     while time.time() - t0 < wait:
         for pid in launcher_pids() - before - closed:

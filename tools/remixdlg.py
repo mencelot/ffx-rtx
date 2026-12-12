@@ -1,9 +1,8 @@
 """Watch for the "RTX Remix Crash Report" window of ffxhost.exe and answer it, so scripted runs don't hang.
 
-Rule (C:\\ok\\WINDOWS.md): answer No to any RTX Remix Crash Report dialog. The 1.6.1 runtime also shows an
+Rule: answer No to any RTX Remix Crash Report dialog. The 1.6.1 runtime also shows an
 information-only notice at startup after a crashed (or force-killed) run: "The RTX Remix Runtime crashed last time ...",
-whose only button is OK. That one is acknowledged with OK (the user is fine with Remix telemetry, see memory
-remix-telemetry). Every answer is appended to runs/actions.log.
+whose only button is OK. That one is acknowledged with OK. Every answer is appended to runs/actions.log.
 
     import remixdlg; w = remixdlg.Watcher(); w.start(); ...; w.stop()
 """
