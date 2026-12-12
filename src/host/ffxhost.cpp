@@ -26,6 +26,8 @@
 #include <set>
 #include <unordered_map>
 #include <algorithm>
+#include <numeric>
+#include <execution>
 #include <mutex>
 #include <thread>
 #include <atomic>
@@ -90,6 +92,14 @@ static bool g_fxHueLum = true;   // --no-fx-hue-lum. Remix emits a blended-emiss
                                  // divides the brightness by that luminance (red was emitted at 0.21, blue 0.07, grey 0.5 at 0.5)   // --fx-probe-cols a,b,c (hex rgb; single quads)   // --fx-probe L,a: test stacks of baked-effect quads (see BuildFrame)
 static uint32_t g_fxCategory = 0;    // --fx-category bits: Remix instance category flags for effect instances (512 = particle)
 static uint32_t g_fxBakeDebug = 0;   // --fx-bake-debug texId: log the bake's numbers at its brightest samples
+static bool g_fxBakePar = true;      // --fx-bake-serial: bake large effect draws on one core (as before 12 Dec 2026), for comparison
+// x^2.2 on [0, 1] from a table (error < 1e-7): the bake called powf six times per grid vertex.
+struct Pow22Lut {
+    float v[4098];
+    Pow22Lut() { for (int i = 0; i <= 4097; i++) v[i] = powf(i / 4096.0f, 2.2f); }
+    float operator()(float x) const { if (!(x > 0)) return 0; if (x >= 1) return 1; const float f = x * 4096.0f; const int i = (int)f; return v[i] + (v[i + 1] - v[i]) * (f - i); }
+};
+static const Pow22Lut g_pow22;
 static bool g_fxBakeScreen = true;   // --fx-bake-uv-stack: old stack sum (same uv, nearby). Default: the layers of a draw that
                                      // cover the point on the camera's view plane, each with its own texel (concentric halos)
 static int g_fxBakeTris = 64;
@@ -1705,7 +1715,8 @@ struct Renderer {
                 if (t2 + 1 < nt) { int sh = 0; for (int e = 0; e < 3; e++) for (int e2 = 0; e2 < 3; e2++) sh += idx[t2 * 3 + e] == idx[(t2 + 1) * 3 + e2]; r.pairNext = sh >= 2; }
                 if (r.ok) for (int e = 0; e < 3; e++) for (int k = 0; k < 2; k++) { float x = crd(idx[t2 * 3 + e], k); gmin[k] = std::min(gmin[k], x); gmax[k] = std::max(gmax[k], x); }
             }
-            const int G = 32; std::vector<std::vector<uint32_t>> grid(G * G);
+            const int G = nt <= 4 ? 1 : nt <= 48 ? 8 : 32;   // a lone quad needs no grid: 32 x 32 cells cost it 1024 small allocations
+            std::vector<std::vector<uint32_t>> grid(G * G);
             float gs[2] = {gmax[0] > gmin[0] ? G / (gmax[0] - gmin[0]) : 0.0f, gmax[1] > gmin[1] ? G / (gmax[1] - gmin[1]) : 0.0f};
             auto cellOf = [&](float x, int k) { return std::min(G - 1, std::max(0, (int)floorf((x - gmin[k]) * gs[k]))); };
             for (size_t t2 = 0; t2 < nt; t2++) {
@@ -1715,7 +1726,10 @@ struct Renderer {
                 const float eps = scr ? 1e-6f : 1e-4f;
                 for (int gy = cellOf(lo[1] - eps, 1); gy <= cellOf(hi[1] + eps, 1); gy++) for (int gx = cellOf(lo[0] - eps, 0); gx <= cellOf(hi[0] + eps, 0); gx++) grid[gy * G + gx].push_back((uint32_t)t2);
             }
-            for (size_t t = 0; t < nt; t++) {
+            // Pass 1 (serial): subdivision and output slot per triangle. Pass 2 fills the slots; each triangle writes only its
+            // own range, so large bakes run over the cores (the campfire re-bakes 20..36 thousand grid vertices every frame,
+            // 15..21 ms on one core: more than half of a 33 ms game frame, and game frames were dropped).
+            auto triNOf = [&](size_t t) -> int {
                 const remixapi_HardcodedVertex* V[3] = {&verts[idx[t * 3]], &verts[idx[t * 3 + 1]], &verts[idx[t * 3 + 2]]};
                 const float* C[3] = {&g_fxHdr[idx[t * 3] * 4], &g_fxHdr[idx[t * 3 + 1] * 4], &g_fxHdr[idx[t * 3 + 2] * 4]};
                 float e1[3], e2[3], cr[3], uvext = 0; bool bad = false;
@@ -1728,10 +1742,21 @@ struct Renderer {
                     float du = (W->texcoord[0] - V[e]->texcoord[0]) * (dt ? dt->w : 64), dv = (W->texcoord[1] - V[e]->texcoord[1]) * (dt ? dt->h : 64);
                     uvext = std::max(uvext, sqrtf(du * du + dv * dv));
                 }
-                if (bad || cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2] < 1e-12f) { ndegen++; continue; }   // e.g. [0,0,0] on a 0xCDCDCDCD vertex
-                const int N = std::max(1, std::min(g_fxBakeN, (int)ceilf(uvext / std::max(1, sheetBake ? g_fxBakeSheetTexels : g_fxBakeTexels))));
-                triN[t] = (uint32_t)N; triO[t] = (uint32_t)nv.size();
-                for (int i = 0; i <= N; i++) for (int j = 0; j <= N - i; j++) {
+                if (bad || cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2] < 1e-12f) return 0;   // e.g. [0,0,0] on a 0xCDCDCDCD vertex
+                return std::max(1, std::min(g_fxBakeN, (int)ceilf(uvext / std::max(1, sheetBake ? g_fxBakeSheetTexels : g_fxBakeTexels))));
+            };
+            size_t nvTotal = 0;
+            for (size_t t = 0; t < nt; t++) {
+                const int N = triNOf(t); if (!N) { ndegen++; continue; }
+                triN[t] = (uint32_t)N; triO[t] = (uint32_t)nvTotal; nvTotal += (size_t)(N + 1) * (N + 2) / 2;
+            }
+            nv.resize(nvTotal); E.resize(nvTotal * 3);
+            auto bakeTri = [&](size_t t) {
+                const int N = (int)triN[t]; if (!N) return;
+                const remixapi_HardcodedVertex* V[3] = {&verts[idx[t * 3]], &verts[idx[t * 3 + 1]], &verts[idx[t * 3 + 2]]};
+                const float* C[3] = {&g_fxHdr[idx[t * 3] * 4], &g_fxHdr[idx[t * 3 + 1] * 4], &g_fxHdr[idx[t * 3 + 2] * 4]};
+                size_t o = triO[t];
+                for (int i = 0; i <= N; i++) for (int j = 0; j <= N - i; j++, o++) {
                     float w[3] = {(float)i / N, (float)j / N, 0}; w[2] = 1 - w[0] - w[1];
                     remixapi_HardcodedVertex v{}; float c[4], uv[2], tx[4] = {1, 1, 1, 1};
                     for (int k = 0; k < 3; k++) { v.position[k] = w[0] * V[0]->position[k] + w[1] * V[1]->position[k] + w[2] * V[2]->position[k];
@@ -1779,7 +1804,7 @@ struct Renderer {
                         }
                         for (int k = 0; k < 3; k++) if (S[k] > 1e-6f) {
                             float T;
-                            if (g_fxBakeBg >= 0) { float B = std::min(fxBakeBgNext >= 0 ? fxBakeBgNext : g_fxBakeBgRgb[0] >= 0 ? g_fxBakeBgRgb[k] : g_fxBakeBg, 0.99f); T = powf(B + std::min(S[k], 1 - B), 2.2f) - powf(B, 2.2f); }
+                            if (g_fxBakeBg >= 0) { float B = std::min(fxBakeBgNext >= 0 ? fxBakeBgNext : g_fxBakeBgRgb[0] >= 0 ? g_fxBakeBgRgb[k] : g_fxBakeBg, 0.99f); T = g_pow22(B + std::min(S[k], 1 - B)) - g_pow22(B); }
                             else { T = g_fxBakeClip > 0 ? std::min(S[k], g_fxBakeClip) : S[k]; if (g_fxBakeGamma != 1.0f) T = powf(T, g_fxBakeGamma); }
                             f[k] = T / S[k];
                         }
@@ -1789,16 +1814,20 @@ struct Renderer {
                     // and the green not, the outer yellow rings turned green
                     const int mk = lay[0] >= lay[1] ? (lay[0] >= lay[2] ? 0 : 2) : (lay[1] >= lay[2] ? 1 : 2);
                     const float top = lay[mk] * f[mk];
-                    if (g_fxBakeDebug == texId && (nv.size() % 97) == 0)
+                    if (g_fxBakeDebug == texId && (o % 97) == 0)
                         Log("fx bake debug tex %u: uv %.3f %.3f tx %.2f %.2f %.2f %.2f c %.2f %.2f %.2f %.2f lay %.3f %.3f %.3f f %.3f %.3f %.3f", texId, uv[0], uv[1],
                             tx[0], tx[1], tx[2], tx[3], c[0], c[1], c[2], c[3], lay[0], lay[1], lay[2], f[0], f[1], f[2]);
                     for (int k = 0; k < 3; k++) {
-                        float g = std::min(lay[k] * f[k], top);   // x g_fxBakeGain in the material
-                        E.push_back(g); emax = std::max(emax, g);
+                        E[o * 3 + k] = std::min(lay[k] * f[k], top);   // x g_fxBakeGain in the material
                     }
-                    nv.push_back(v);
+                    nv[o] = v;
                 }
-            }
+            };
+            if (g_fxBakePar && nvTotal >= 600 && nt >= 4 && g_fxBakeDebug != texId) {
+                std::vector<uint32_t> order(nt); std::iota(order.begin(), order.end(), 0u);
+                std::for_each(std::execution::par, order.begin(), order.end(), [&](uint32_t t) { bakeTri(t); });
+            } else for (size_t t = 0; t < nt; t++) bakeTri(t);
+            for (float g : E) emax = std::max(emax, g);
             std::vector<float> bright(nv.size(), 0.0f); std::vector<uint32_t> hueRgb(nv.size(), 0xFFFFFFu);
             if (emax > 0) {   // per vertex: hue (max channel 1) and the brightness Remix needs for it
                 emax = 0;
@@ -1872,12 +1901,21 @@ struct Renderer {
             size_t gk = 0;
             for (auto& g : groups) {
                 if (g.second.size() < 3) { gk++; continue; }
-                std::unordered_map<uint32_t, uint32_t> remap; remap.reserve(g.second.size());
                 auto& V = gv[gk]; auto& I = gix[gk]; I.reserve(g.second.size());
-                for (uint32_t x : g.second) {
-                    auto it = remap.find(x);
-                    if (it == remap.end()) { it = remap.emplace(x, (uint32_t)V.size()).first; V.push_back(verts[x]); }
-                    I.push_back(it->second);
+                // Compact the vertices this surface uses. All pieces index the grid vertices appended after the draw's own
+                // (base .. base + nv), so a flat table replaces the hash map this used (it was a large part of the bake time).
+                const uint32_t gb = (uint32_t)(verts.size() - nv.size());
+                std::vector<uint32_t> slot(nv.size(), 0xFFFFFFFFu); bool flat = true;
+                for (uint32_t x : g.second) if (x < gb || x - gb >= slot.size()) { flat = false; break; }
+                if (flat) {
+                    for (uint32_t x : g.second) { uint32_t& s = slot[x - gb]; if (s == 0xFFFFFFFFu) { s = (uint32_t)V.size(); V.push_back(verts[x]); } I.push_back(s); }
+                } else {
+                    std::unordered_map<uint32_t, uint32_t> remap; remap.reserve(g.second.size());
+                    for (uint32_t x : g.second) {
+                        auto it = remap.find(x);
+                        if (it == remap.end()) { it = remap.emplace(x, (uint32_t)V.size()).first; V.push_back(verts[x]); }
+                        I.push_back(it->second);
+                    }
                 }
                 remixapi_MeshInfoSurfaceTriangles st{}; st.vertices_values = V.data(); st.vertices_count = V.size();
                 st.indices_values = I.data(); st.indices_count = I.size(); st.skinning_hasvalue = 0;
@@ -2851,6 +2889,7 @@ int main(int argc, char** argv) {
         else if (a == "--sky-layers") g_skyLayers = true;
         else if (a == "--no-sky-layer-bake") g_skyLayerBake = false;
         else if (a == "--fx-bake-uv-stack") g_fxBakeScreen = false;
+        else if (a == "--fx-bake-serial") g_fxBakePar = false;
         else if (a == "--fx-probe" && i + 1 < argc) { if (sscanf(argv[++i], "%d,%d,%f,%d", &g_fxProbeL, &g_fxProbeA, &g_fxProbeD, &g_fxProbeFlip) < 1) g_fxProbeL = -1; }
         else if (a == "--fx-probe-cols" && i + 1 < argc) { unsigned x[3] = {0, 0, 0}; sscanf(argv[++i], "%x,%x,%x", &x[0], &x[1], &x[2]); for (int k = 0; k < 3; k++) g_fxProbeCol[k] = x[k] | 0x1000000u; }
         else if (a == "--no-fx-hue-lum") g_fxHueLum = false;
