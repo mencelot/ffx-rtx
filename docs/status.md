@@ -1,51 +1,81 @@
 # Status
 
-As of 11 December 2026.
+As of 12 December 2026.
 
 ## Tested
 
 | Area | Result |
 |---|---|
-| Boot screens, intro (campfire scene) | Path traced; look tuned against the original |
-| Title menu, new-game options, load and save screens | Shown through the 2D layer in play mode |
+| Boot screens, intro (weapons on the hill, campfire) | Path traced; compared against the original shot by shot |
+| Title menu, new-game options, load and save screens, dialogs | Shown through the 2D layer; match the game in compare mode |
 | Zanarkand opening, first battles, movies | Played through; stable |
-| Submerged Ruins | Sky, water, distance fog and effects translated; look matching in progress |
+| Submerged Ruins, Underwater Hall | Sky, water, distance fog, effects; first indoor scene with the fill light |
+| Salvage Ship deck (night) | Night sky as the scene's light; searchlights as real spotlights with shafts |
+| Besaid: sea, beach, underwater battle, valley | Sky in parts, backdrop shell and blended-only skies handled; a real sun in daylight |
 
-Longest continuous sessions so far are about 20 minutes each, with scene fades, dialogues, battles and movies.
+Longest continuous session so far is about 47 minutes (frame generation and neural rendering on, no errors).
+Most of the game has not been visited.
 
 ## Stability
 
-- Two faults in the Remix 1.6.1 runtime caused device loss during play. Both are worked around in the host and its
-  configuration; see `REMIX-BUGS.md`. One is reproduced on demand, the other is not.
+- Two faults in the Remix 1.6.1 runtime caused device loss during play. Both are worked around in the host and
+  its configuration; see `REMIX-BUGS.md`. One is reproduced on demand, the other is not. No device loss since.
 - A crash in the game at movie start was a hook defect and is fixed.
-- No device loss has occurred since those changes.
+- A host crash on frames without character lights (boot, menus) in one look is fixed.
+
+## Look
+
+- The default look (`--look painted`) reproduces the game's painted light and matches the original closely.
+- The real look (`--look real`: sky light, a sun, PBR maps for every surface texture, reflections) is the
+  direction of the project and what recent sessions were played in. It is not the default yet.
+- Material maps exist for all 12,825 surface textures of the game (generated locally, not in the repository).
 
 ## Known gaps
 
 **Look**
-- Scene lighting is a neutral fill plus the game's character lights. Per-map lighting derived from the baked
-  vertex colours is not done; as a result some surfaces are too grey and characters stand out against the scene.
-- Lightning in the sky renders as flat-shaded triangles; the game's glow pass is not reproduced.
-- Fog banks (blended sprite sheets) are fainter than in the original, because the game blends them towards a
-  colour and the host can only add light.
-- Remix distance fog cannot express the game's fog limit, so far geometry is matched at one distance only.
-- Dark translucent menu panels are fainter than in the original, because the 2D layer is keyed on brightness.
+- Under water the colours are strong and the surface reads as a dark ceiling; sun strength and colour are not
+  settled.
+- Besaid beach: the game's painted shade sheets show as grey see-through triangles; the cove under the cliff is
+  very dark.
+- Lightning renders as flat-shaded triangles; the game's glow pass is not reproduced.
+- Fog banks are much fainter than in the original, because the game blends them towards a colour and the host can
+  only add light. Remix distance fog cannot express the game's fog ceiling.
+- Characters: bright cloth is over the game's level in the painted look; face shader variants with layered
+  textures show only their first layer.
+- Water: one of the game's moving layers is animated, not all; no light spots on water.
+- Searchlight shafts are white where the game's have a coloured core; one of the deck's beams does not show.
+- A save sphere's body is still drawn in the 2D layer and shows in front of geometry.
 
 **Coverage**
-- Four of the game's 66 effect shader types have been translated. Others are drawn as generic emissive sheets.
-- One water shader variant is handled. Ice and other special surface shaders have not been met.
-- Most maps, characters, monsters and all spell effects have not been visited.
+- About 50 of the game's 70 effect shader types are not translated. An untranslated effect stays in the game's 2D
+  layer and shows through solid objects.
+- Darkening and subtracting effects cannot be expressed as emissive sheets at all.
+- Ice and other special surface shaders have not been met.
+- Low-confidence material labels (about 4,000 textures) have not been reviewed.
 
-**Compare mode**
-- The Remix window shows only the 3D scene; menus, text and the minimap appear in the game's own window.
-- The title screen's animated background is not shown on the Remix side.
-
-**Other**
+**Running**
+- The host drops game frames when its frame build is long: about 2 per second in effect-heavy scenes, up to 12
+  percent over a long session.
+- The Remix menu (Alt+X) cannot be opened in a fullscreen run.
 - The host window is reported as not responding by Windows in windowed mode, although it keeps rendering.
-- Occasional stretches of low frame rate in both windows have been observed; the cause is not known.
-- A host or hook change needs a full restart of the game.
+- Occasional stretches of low frame rate in both windows; the cause is not known.
+- A host or hook change needs a full restart of the game. Numbers in `host\live.conf` and `host\lights.ini` do not.
+- A dialogue's first frame can show as a two-frame black flash.
 
 ## Performance
 
-About 30 fps from the game (its own cap) and roughly 100 fps from Remix at 1920x1080 with DLSS on an RTX 5080.
-These are observations from play, not benchmarks.
+Observations from play on an RTX 5080, not benchmarks.
+
+- The game runs at its own 30 frames per second.
+- 1920x1080 with DLSS: roughly 100 Remix frames per second.
+- 3840x2160 with DLSS Performance: 75 to 100 in the intro without frame generation. With frame generation the
+  Remix frame rate follows the game's and is multiplied on screen.
+- Host frame build: 6 to 8 ms in plain scenes, 14 to 24 ms where many effects are baked each frame.
+- Volumetric haze costs nothing measurable.
+
+## Not decided
+
+- A licence.
+- Whether the two runtime bugs are reported upstream.
+- Whether the real look becomes the default, and whether compare mode shows the 2D layer on the Remix side by
+  default.

@@ -1,0 +1,146 @@
+# The look: how the host turns the game's frame into a path-traced one
+
+What the host does with each part of the picture, why, and what was tried and dropped. The facts about the game
+are in [ffx-engine.md](ffx-engine.md); the runtime's behaviour is in [remix-behaviour.md](remix-behaviour.md).
+
+The aim is not a pixel copy of the original. The game's picture is the sanity check; the result should look like
+the game with real light.
+
+## Three looks
+
+`--look` selects a bundle of host settings.
+
+| Look | Scenery | Characters | Lights | State |
+|---|---|---|---|---|
+| `painted` | Emits texture times the painted vertex colour | The game's character formula evaluated per vertex, inside the material | Sky as a dome light adds to it | Host default. Matches the game closely; has no cast shadows, because an emitter cannot be in shadow |
+| `relit` | Painted light divided out of the albedo by a fitted model | Lit by scene lights | `lights.ini` | The first approach. Kept for comparison |
+| `real` | Albedo with PBR maps | Lit by sun and sky, with a weak fill from the game's character lights | Sky dome light, a sun, a fill dome indoors | The direction of the project: real lights on real materials |
+
+`--look real` sets: a sun from the sky (`--sun-auto 1.2 --sun-sat 0.75`), `--fill-dome 1`, `--chr-ambient 0.06`,
+`--chr-tex 1.15`, `--specular 2`, `lights-real.ini`, and `--pbr-dir ..\pbr\dds-all` (see
+[materials.md](materials.md); without that folder the look runs with albedo only).
+
+Why the direction moved from painted to real: the painted look reproduces the game almost exactly, which shows
+that the translation is right, but it adds little that path tracing is for. Shadows, contact and reflections need
+real lights on surfaces that respond to light. The painted look stays as the reference.
+
+## Scenery
+
+- Opaque scenery is sent single sided where the game culls, with triangles rewound so that the side the game
+  shows is Remix's front (`--cull 1`). Without this, cameras placed behind walls see the wall.
+- World matrices carry a scale of 10; it is baked into cached meshes.
+- `relit` un-bakes the painted light: `albedo * min(1, 2 * COLOR0 / fit(n))`, where `fit` is ambient plus one
+  directional light fitted to the map's vertex colours (`tools/bakedlight.py`). It keeps occlusion and hue. Its
+  weakness: the fit explains little of the painting, and the division clips most vertices to 1.
+- `painted` shows the painting whole as emission (`--env-ambient`, `--vc-gamma`).
+- Specular is off in `rtx.conf` for the painted and relit looks (see "the specular floor" in remix-behaviour.md).
+  The real look turns reflections back on without the direct highlight.
+
+## Characters
+
+- Skinned on the CPU from the bone palette; cloth follows the vertex shader's blend.
+- `painted`: the game's light formula per vertex, from the draw's own constants (`--chr-light 1`), with a curve and
+  gain fitted on the intro close-ups.
+- Character draws that are alpha tested (hair cards) go single sided and are sent as an opaque cut-out at the
+  game's threshold. Double sided hair shows the unlit backs of the cards: dark hair with light rectangles.
+- Sending the game's three character lights as scene lights lights the scenery too, from the wrong side and far
+  too strongly once nothing blocks them. In the real look they are a faint fill only (`chrlights 0.01`).
+- Open: bright cloth is 10 to 20 percent over the game in the painted look; face shader variants with layered
+  textures show only their first layer.
+
+## Sky
+
+- The sky is baked on the CPU into a latitude-longitude image and given to Remix as a **dome light**
+  (`BakeSkyDome`). The game's formula is applied per texel with the vertex colour gradient, and blended cloud or
+  haze layers are composited in.
+- An emissive shell mesh was the first approach. It blocks every distant light and the dome light, so far scenery
+  stayed dark whatever the lights were set to.
+- A sky can arrive in parts that the game culls when out of view. The dome is built from every part seen in the
+  scene, rebuilt when a new part appears, and kept on frames that draw none. Treating a part as an ordinary wall
+  makes the light switch off and on as the player walks.
+- A scene change (a frame of static draws of which none was in the previous such frame) drops the collected parts.
+- An alpha-blended dome is the scene's sky when no opaque one exists. It has its own cache entry, because some
+  scenes draw an opaque dome only for the first seconds after a load.
+- A closed opaque shell around the camera is taken as sky even below sky size. A sky-sized disc that lies wholly
+  below the horizon is ground.
+- A scene with more than a few instances and no sky at all (indoors) gets an even fill dome (`--fill-dome`), at
+  the painted light's average level. Without it such a scene is black in the real look.
+
+## Sun
+
+- **From the sky** (`--sun-auto`): spherical harmonics of the dome bake give the side most of the sky's light
+  comes from. A distant light from there adds a multiple of what the sky alone puts on a surface facing it, in the
+  sky's colour on that side. It needs a real sideways share: a sky that is only brighter towards the horizon all
+  round has no sun in it.
+- **From the painted light** (`--sun-fit`): a daytime sky without a bright side still gets a sun. Its direction is
+  a least-squares fit of the static scenery's vertex colour brightness against the surface normal, once per scene,
+  with the elevation kept between 30 and 80 degrees.
+- **Night gets no sun.** Night is a dome whose upper half has a mean linear level under `--sun-night` (0.04).
+- The sun takes no part in the volumetric light (`--sun-vol 0`), or it lays a veil over any scene with haze on.
+- Strength is chosen by picture; under the fixed exposure the response is strongly compressed.
+
+## Water
+
+- A translucent Remix material with the game's ripple normal maps converted to octahedral encoding, and the
+  shader's UV scroll applied per frame. Recognised by its texture bindings, since water shaders come in variants.
+- A water sheet that is not recognised arrives as an ordinary mesh with its base texture: a flat coloured sheet,
+  or, when it is sky sized, a glowing floor.
+- It is deliberately darker than the game's. Open: only one of the game's moving layers is animated.
+
+## Fog and haze
+
+- The game's distance fog is mapped to Remix distance fog and matched at one distance, because Remix fog has no
+  ceiling. Colour goes through the game's tone curve.
+- Fog banks and mist sheets are effect sprites the game blends towards a colour. Drawn additive they are much
+  fainter than in the game on a dark background. Parked.
+- Volumetric haze is off in `rtx.conf` and switched on from `host/live.conf` for scenes with light shafts.
+
+## Effects
+
+- Additive and blended effect draws become emissive surfaces. Remix's emission depends non-linearly on colour and
+  alpha, so brightness is matched per vertex.
+- **Effect bake:** small additive draws are subdivided on the CPU, the game's formula is evaluated per grid vertex,
+  layers stacked in the same place are summed and clipped as the game's 8-bit target would, and the result is
+  converted to linear light for the background level behind it. This is what makes stacked glow sprites come out as
+  the game shows them.
+- The bake runs every frame for animated effects and is the host's main CPU cost in effect-heavy scenes. It is
+  spread over the CPU cores.
+- Effect materials take no light (`--fx-unlit 1`). Otherwise strong real lights show every sprite as a square.
+- An effect the host does not draw stays in the game's 2D layer and shows through solid objects. The fix is always
+  to add the shader to the host and, mirrored, to the hook's skip list.
+- **Effect lights** (`--fx-lights`): clusters of glowing effects near the camera become sphere lights, with a cap,
+  so a campfire lights the ground. Off by default; strength calibrated by picture.
+- **Beam lights** (`--beam-lights`): each long thin additive cone becomes a real spotlight at its narrow end, and
+  the game's cone and core shapes are left out. Visible shafts need the haze from `live.conf`.
+- Camera-fixed effects (logo, credits) go to the 2D layer.
+- Open: lightning arrives as flat-shaded triangles without the game's glow pass; about 50 effect shader types are
+  not translated (see ffx-engine.md).
+
+## 2D layer, fades, black frames
+
+- In play mode the hook skips the draws the host renders, so the game's own back buffer holds only menus, text and
+  movies. That image is sent with each frame and drawn over the path-traced result.
+- The game's alpha is not coverage. Keyed on brightness, dark panels turn see-through and black is lifted by
+  whatever is under the layer. In compare mode (`uiDual=1`) the hook draws the 2D draws a second time into a private
+  target with real coverage alpha, and the host uses that alpha as sent.
+- An opaque black quad goes under the layer on black game frames.
+- Fades: the hook composes the frame's fade quads into "shown = scene * K + C"; the host applies K through the
+  exposure and submits only the camera when K is near zero.
+- Frames rendered through the game's placeholder camera are shown black with a real far-away camera.
+
+## Live tuning
+
+- `host/lights.ini` (or `--lights-file`) is re-read every second.
+- `host/live.conf` is re-read whenever it is saved: `rtx.<option> = value` lines and `host.<name> = number` for the
+  beam, effect-light and sun settings.
+- Everything else needs a rebuild and a restart of the game.
+
+## Settled by eye
+
+These are decisions made on the picture, not open questions:
+
+- Fog as it is (the earlier, darker fog colour; far towers stay shaded silhouettes).
+- Water darker than the game's.
+- Night skies stay dark; night scenes get no sun.
+- Every daytime scene gets a real sun.
+- Replaced effects drop the game's original shapes: where a real light stands in for a beam, the painted cone goes.

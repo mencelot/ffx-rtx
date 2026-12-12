@@ -66,6 +66,9 @@ runs in one area), but there is no before/after test.
 
 ## Limits and surprises (not bugs, but they cost time)
 
+The fuller list of how the runtime behaves when driven through the API (light units, emission of blended surfaces,
+volumetrics, culling, tone mapping) is in [docs/remix-behaviour.md](docs/remix-behaviour.md).
+
 - **Distance fog has no cap.** `composite.slangh` implements D3D9 linear / exp / exp2 fog only. A game fog with a
   maximum ("at most 39 %") cannot be expressed; we match one distance and accept the rest.
 - **Distance fog does not touch the sky.** Nothing beyond `rtx.maxFogDistance` is fogged, and a dome light is never
