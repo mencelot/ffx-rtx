@@ -19,6 +19,7 @@ tools/__pycache__/
 !/host/dxvk.conf
 !/host/lights.ini
 !/host/lights-intro.ini
+!/host/live.conf
 
 # Analysis outputs: summaries only (no extracted shaders, no archive listing)
 !/recon/

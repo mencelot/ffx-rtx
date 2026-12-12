@@ -163,6 +163,12 @@ static float g_fxLightRadius = 1.5f, g_fxLightMaxDist = 300.0f, g_fxLightMaxArea
 static float g_beamLights = 0.0f;     // --beam-lights k: the game's searchlight beams (long thin additive cones) also become real spotlights
                                       // of strength k at their narrow end (Renderer::FxBeam). Off by default.
 static float g_beamCone = 4.0f, g_beamSoft = 0.5f, g_beamRadius = 2.0f, g_beamMinLen = 400.0f, g_beamOffset = 8.0f, g_beamVol = 1.0f; static int g_beamMax = 8;
+                                      // --beam-soft f: share of the cone (0..1, from its edge inwards) over which the light fades in. Remix takes the
+                                      // softness in cosine units (smoothstep from cos(cone) to cos(cone) + softness): 0.5 as a plain number left a
+                                      // 4 degree cone at 0.007 % of its strength (12 Dec 2026), so the host scales it by 1 - cos(cone).
+static float g_beamKeepCones = 0.0f;  // --beam-keep-cones: with beam lights on, still draw the game's own beam cones and their bright cores. Default:
+                                      // they are left out, the real lights replace them (Renderer::DropBeamParts).
+static const float kBeamPartMinLen = 100.0f;   // a thin additive shape at least this long is a beam part (the cores are 188 long, lamp glows under 65)
 static std::vector<std::string> g_confArgs;   // --conf "rtx.option=value" (repeatable): Remix options set after start-up, over rtx.conf
 static float g_fillDome = 0.0f;       // --fill-dome k: a 3D scene without a sky of its own (indoors) gets an even dome light, k x the painted
                                       // light's average level (0.60 0.56 0.50 in "white surface shows" units). Without it such scenes
@@ -1021,7 +1027,7 @@ struct Renderer {
     struct TexFile { std::wstring path; uint64_t hash = 0; };
     std::map<uint64_t, TexFile> ddsOf;                                   // texture id -> dds file
     std::map<std::pair<uint32_t, int>, remixapi_MaterialHandle> mats;    // (tex id, mode | alphaRef << 8)
-    struct Inst { remixapi_MeshHandle mesh; remixapi_Transform xf; uint32_t category; bool vertexColor, blend, effect, ui, skinned, fxBaked, oneSided, skyOpen; int uiKind; };
+    struct Inst { remixapi_MeshHandle mesh; remixapi_Transform xf; uint32_t category; bool vertexColor, blend, effect, ui, skinned, fxBaked, oneSided, skyOpen; int uiKind; int beamPart; };   // beamPart: AddFxBeam
     // g_cull: is this draw sent single sided, and must its triangles be rewound for it? The game shows the clockwise side
     // (on screen) when it culls counter-clockwise ones: cull BACK (3) with clockwise fronts, or cull FRONT (2) with
     // counter-clockwise fronts. Remix's front is the clockwise side.
@@ -1046,7 +1052,8 @@ struct Renderer {
     }
     // Searchlight beams (12 Dec 2026, the salvage ship's deck): the game fakes a light shaft with a long thin additive cone that
     // lights nothing. With --beam-lights each one also becomes a real spotlight at its narrow end, pointing along it.
-    struct FxBeam { bool on = false; float apex[3] = {}, dir[3] = {}, len = 0, r0 = 0, r1 = 0, rgb[3] = {1, 1, 1}; };
+    // part: any long thin additive shape (the 940 long cones and the 188 long bright cores along the same lines); on: long enough to be a lamp.
+    struct FxBeam { bool on = false, part = false; float apex[3] = {}, dir[3] = {}, len = 0, r0 = 0, r1 = 0, rgb[3] = {1, 1, 1}; };
     std::vector<FxBeam> fxBeams; std::vector<remixapi_LightHandle> beamLightH; int nBeamLog = 0;
     static FxBeam BeamFrom(const std::vector<remixapi_HardcodedVertex>& v) {   // object space, before the effect bake adds vertices
         FxBeam b; const size_t n = v.size(); if (n < 12) return b;
@@ -1058,7 +1065,7 @@ struct Renderer {
         double tmin = 1e30, tmax = -1e30, rmax = 0; std::vector<float> T(n), R(n);
         for (size_t k = 0; k < n; k++) { const double q[3] = {v[k].position[0] - c[0], v[k].position[1] - c[1], v[k].position[2] - c[2]}; const double t = q[0] * ax[0] + q[1] * ax[1] + q[2] * ax[2];
             const double p[3] = {q[0] - t * ax[0], q[1] - t * ax[1], q[2] - t * ax[2]}; const double r = sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]); T[k] = (float)t; R[k] = (float)r; tmin = std::min(tmin, t); tmax = std::max(tmax, t); rmax = std::max(rmax, r); }
-        const double L = tmax - tmin; if (L < g_beamMinLen || rmax > 0.05 * L) return b;   // long and thin
+        const double L = tmax - tmin; if (L < kBeamPartMinLen || rmax > 0.05 * L) return b;   // long and thin
         double lo = 0, hi = 0; int nlo = 0, nhi = 0;
         for (size_t k = 0; k < n; k++) { if (T[k] < tmin + 0.15 * L) { lo += R[k]; nlo++; } else if (T[k] > tmax - 0.15 * L) { hi += R[k]; nhi++; } }
         if (!nlo || !nhi) return b; lo /= nlo; hi /= nhi;
@@ -1067,13 +1074,36 @@ struct Renderer {
         b.len = (float)L; b.r0 = (float)std::min(lo, hi); b.r1 = (float)std::max(lo, hi);
         double rgb[3] = {0, 0, 0}; for (const auto& x : v) { rgb[0] += (x.color >> 16) & 255; rgb[1] += (x.color >> 8) & 255; rgb[2] += x.color & 255; }
         const double mx = std::max(rgb[0], std::max(rgb[1], rgb[2])); if (mx > 0) for (int i = 0; i < 3; i++) b.rgb[i] = (float)(rgb[i] / mx);
-        b.on = true; return b;
+        b.part = true; b.on = L >= g_beamMinLen; return b;
     }
-    void AddFxBeam(const FxBeam& e, const float* xf) {   // xf: 3 x 4 rows, local -> world
+    int AddFxBeam(const FxBeam& e, const float* xf) {   // xf: 3 x 4 rows, local -> world. Returns the part's number in fxBeams + 1 (0: none) for Inst::beamPart.
         FxBeam w = e; float l = 0;
         for (int r = 0; r < 3; r++) { w.apex[r] = xf[r * 4] * e.apex[0] + xf[r * 4 + 1] * e.apex[1] + xf[r * 4 + 2] * e.apex[2] + xf[r * 4 + 3]; w.dir[r] = xf[r * 4] * e.dir[0] + xf[r * 4 + 1] * e.dir[1] + xf[r * 4 + 2] * e.dir[2]; l += w.dir[r] * w.dir[r]; }
-        l = sqrtf(l); if (!(l > 1e-6f)) return; for (float& x : w.dir) x /= l; w.len *= l; w.r0 *= l; w.r1 *= l; fxBeams.push_back(w);
+        l = sqrtf(l); if (!(l > 1e-6f)) return 0; for (float& x : w.dir) x /= l; w.len *= l; w.r0 *= l; w.r1 *= l; fxBeams.push_back(w); return (int)fxBeams.size();
     }
+    // The real lights replace the game's fake shafts (the user, 12 Dec 2026: "ditch the games original asset ... keep only our own real
+    // lights"): leave out every beam part that lies along a lamp's line. Parts of a cylinder have no narrow end, so the test uses the
+    // part's middle and takes either direction.
+    void DropBeamParts() {
+        if (!(g_beamLights > 0) || g_beamKeepCones > 0 || fxBeams.empty()) return;
+        size_t kept = 0, dropped = 0;
+        for (size_t i = 0; i < insts.size(); i++) {
+            bool drop = false;
+            if (insts[i].beamPart > 0 && (size_t)insts[i].beamPart <= fxBeams.size()) {
+                const FxBeam& p = fxBeams[insts[i].beamPart - 1];
+                for (const FxBeam& b : fxBeams) {
+                    if (!b.on) continue;
+                    float dp = 0, t = 0, q[3]; for (int r = 0; r < 3; r++) { dp += p.dir[r] * b.dir[r]; q[r] = p.apex[r] + p.dir[r] * p.len * 0.5f - b.apex[r]; t += q[r] * b.dir[r]; }
+                    float d2 = 0; for (int r = 0; r < 3; r++) { const float o = q[r] - t * b.dir[r]; d2 += o * o; }
+                    if (fabsf(dp) > 0.97f && d2 < 25.0f * 25.0f && t > -50.0f && t < b.len + 50.0f) { drop = true; break; }
+                }
+            }
+            if (drop) dropped++; else insts[kept++] = insts[i];
+        }
+        insts.resize(kept);
+        if (dropped && nBeamDropLog < 4) { nBeamDropLog++; Log("beam lights: %zu of the game's beam shapes left out (cones and cores along the lamps' lines)", dropped); }
+    }
+    int nBeamDropLog = 0;
     struct Cached { FxEmit emit; FxBeam beam; remixapi_MeshHandle mesh = nullptr; bool sky = false, fxBaked = false; std::vector<float> skyPts; remixapi_LightHandle dome = nullptr; };   // skyPts: world positions (fog stop)
     float skyNear = 1e30f;   // this frame: distance from the camera to the nearest sky vertex
     bool fxLastBaked = false;          // MakeFxMesh: the mesh it returned is baked (hue in the vertex colour)
@@ -2084,6 +2114,7 @@ struct Renderer {
         if (g_beamLights > 0 && haveCam && !hidden && !fxBeams.empty()) {
             std::vector<FxBeam> keep;   // one light per lamp: the game draws a long faint cone and a short bright core along the same line
             for (const FxBeam& b : fxBeams) {
+                if (!b.on) continue;
                 bool dup = false;
                 for (FxBeam& k : keep) { float dd = 0, dp = 0; for (int r = 0; r < 3; r++) { dd += (k.apex[r] - b.apex[r]) * (k.apex[r] - b.apex[r]); dp += k.dir[r] * b.dir[r]; }
                     if (dd < 25.0f * 25.0f && dp > 0.97f) { dup = true; if (b.len > k.len) k = b; break; } }
@@ -2095,7 +2126,8 @@ struct Renderer {
                 remixapi_LightInfoSphereEXT sl{}; sl.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_SPHERE_EXT;
                 sl.position = {b.apex[0] + b.dir[0] * g_beamOffset, b.apex[1] + b.dir[1] * g_beamOffset, b.apex[2] + b.dir[2] * g_beamOffset}; sl.radius = r;
                 sl.shaping_hasvalue = 1; sl.shaping_value.direction = {b.dir[0], b.dir[1], b.dir[2]};
-                sl.shaping_value.coneAngleDegrees = std::max(g_beamCone, atanf(b.r1 / std::max(1.0f, b.len)) * 57.29578f); sl.shaping_value.coneSoftness = g_beamSoft; sl.shaping_value.focusExponent = 0;
+                sl.shaping_value.coneAngleDegrees = std::max(g_beamCone, atanf(b.r1 / std::max(1.0f, b.len)) * 57.29578f);
+                sl.shaping_value.coneSoftness = std::min(1.0f, std::max(0.0f, g_beamSoft)) * (1.0f - cosf(sl.shaping_value.coneAngleDegrees / 57.29578f)); sl.shaping_value.focusExponent = 0;
                 sl.volumetricRadianceScale = g_beamVol;
                 remixapi_LightInfo li{}; li.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO; li.hash = 0xBEA3000000ULL + usedB; li.pNext = &sl;
                 li.radiance = {b.rgb[0] * k, b.rgb[1] * k, b.rgb[2] * k};
@@ -2251,7 +2283,7 @@ struct Renderer {
                     skyNear = sqrtf(best); }
                 in.mesh = it->second.mesh; memcpy(in.xf.matrix, m.xf, 48); in.fxBaked = it->second.fxBaked;
                 if (g_fxLights > 0 && it->second.emit.on) AddFxEmit(it->second.emit, m.xf);
-                if (g_beamLights > 0 && it->second.beam.on) AddFxBeam(it->second.beam, m.xf);
+                if (g_beamLights > 0 && it->second.beam.part) in.beamPart = AddFxBeam(it->second.beam, m.xf);
                 in.category = (it->second.sky && g_skyCamera) ? REMIXAPI_INSTANCE_CATEGORY_BIT_SKY : 0;
                 in.oneSided = oneSided && !it->second.sky; in.skyOpen = g_skyOpen && it->second.sky;
                 lastSky += it->second.sky; lastStatic++;
@@ -2271,7 +2303,7 @@ struct Renderer {
                     if (worst > 30) { stretchLogs++; Log("stretched skinned draw seq %u vs %u (cloth %d, bones %d): longest edge %.0f", d.r.seq, d.r.vsId, m.vs->cloth, m.vs->bonesSize / 64, worst); }
                 }
                 if (fx) FxBackground(verts, m.xf);
-                if (fx && g_beamLights > 0 && d.r.destBlend == 2) { FxBeam bm = BeamFrom(verts); if (bm.on) AddFxBeam(bm, m.xf); }
+                if (fx && g_beamLights > 0 && d.r.destBlend == 2) { FxBeam bm = BeamFrom(verts); if (bm.part) in.beamPart = AddFxBeam(bm, m.xf); }
                 in.oneSided = oneSided && !(mode & 2);
                 if (in.oneSided && rewind) Rewind(idx);
                 remixapi_MeshHandle mh = fx ? MakeFxMesh(transientHash++, verts, idx, m.tex) : MakeMesh(transientHash++, verts, idx, MaterialFor(m.tex, mode | (m.skinned ? 0x100000 : 0), m.alphaRef));
@@ -2285,6 +2317,7 @@ struct Renderer {
             lastAlpha += m.alphaRef > 0;
             insts.push_back(in);
         }
+        DropBeamParts();
         placeholder = !haveCam || PlaceholderCamera();
         uiOnly = !haveCam && !ui.empty();
         if (haveCam && placeholder) OverlayCamera();
@@ -2792,7 +2825,7 @@ struct LiveConf {
     static std::string Trim(const std::string& s) { size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n"); return a == std::string::npos ? std::string() : s.substr(a, b - a + 1); }
     void Set(const std::string& k, const std::string& v, int& n) {
         static const struct { const char* name; float* v; } tab[] = {
-            {"beam-lights", &g_beamLights}, {"beam-cone", &g_beamCone}, {"beam-soft", &g_beamSoft}, {"beam-radius", &g_beamRadius}, {"beam-vol", &g_beamVol},
+            {"beam-lights", &g_beamLights}, {"beam-cone", &g_beamCone}, {"beam-soft", &g_beamSoft}, {"beam-radius", &g_beamRadius}, {"beam-vol", &g_beamVol}, {"beam-keep-cones", &g_beamKeepCones},
             {"fx-lights", &g_fxLights}, {"fx-light-cap", &g_fxLightCap}, {"fx-light-radius", &g_fxLightRadius} };   // fx-lights from 0: only for effects made afterwards
         if (k.rfind("rtx.", 0) == 0) { if (rx.SetConfigVariable) { rx.SetConfigVariable(k.c_str(), v.c_str()); n++; } }
         else if (k.rfind("host.", 0) == 0) { for (auto& e : tab) if (k.substr(5) == e.name) { *e.v = (float)atof(v.c_str()); n++; } }
@@ -2966,6 +2999,7 @@ int main(int argc, char** argv) {
         if (a == "--beam-soft" && i + 1 < argc) { g_beamSoft = (float)atof(argv[++i]); continue; }
         if (a == "--beam-radius" && i + 1 < argc) { g_beamRadius = (float)atof(argv[++i]); continue; }
         if (a == "--beam-vol" && i + 1 < argc) { g_beamVol = (float)atof(argv[++i]); continue; }
+        if (a == "--beam-keep-cones") { g_beamKeepCones = 1.0f; continue; }
         if (a == "--conf" && i + 1 < argc) { g_confArgs.push_back(argv[++i]); continue; }
         if (a == "--no-fx-more") { g_fxMore = false; continue; }
         if (a == "--fx-prem-gain" && i + 1 < argc) { g_fxPremGain = (float)atof(argv[++i]); continue; }
