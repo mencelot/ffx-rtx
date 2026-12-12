@@ -53,13 +53,15 @@ def main():
     ap.add_argument("--fullscreen", action="store_true"); ap.add_argument("--window", default="1920x1080"); ap.add_argument("--host-args", default="")
     ap.add_argument("--windowed", action="store_true", help="(default now; kept for old command lines)")
     ap.add_argument("--side", action="store_true", help="compare run: the game keeps its own 3D picture (uiLayer=0), its window right of the Remix window, both on top")
+    ap.add_argument("--game-res", default="", help="fullscreen run: the base game's own size instead of the monitor's, windowed (1280x720), to compare")
     ap.add_argument("--hook-ini", default="", help="extra hook.ini lines, comma separated (uiDumpEvery=150,uiLayer=0)")
     a = ap.parse_args()
     old_ini = INI.read_text() if INI.exists() else None
     ffxctl.cmd_kill(a); time.sleep(1.5)
     crashfiles.archive()   # earlier runs' crash dumps out of host/ (moved to runs/crashes/<time>)
     ffxctl.cmd_hook(argparse.Namespace(action="on"))
-    if a.fullscreen: set_game_display(*screen_size(), "SM_BORDERLESS")   # the base game at the monitor's size, borderless; the Remix picture covers it
+    if a.fullscreen and a.game_res: set_game_display(*[int(x) for x in a.game_res.split("x")], "SM_WINDOW")
+    elif a.fullscreen: set_game_display(*screen_size(), "SM_BORDERLESS")   # the base game at the monitor's size, borderless; the Remix picture covers it
     elif a.side: set_game_display(*[int(x) for x in a.window.split("x")], "SM_WINDOW")   # compare run: same size as the Remix window
     else: set_game_display(1280, 720, "SM_WINDOW")
     INI.write_text(LIVE_INI + ("uiLayer=0\n" if a.side else "") + "".join(l.strip() + "\n" for l in a.hook_ini.split(",") if l.strip()))
