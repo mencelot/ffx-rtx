@@ -145,6 +145,9 @@ static float g_sunAuto = 0.0f, g_sunAngle = 2.0f, g_sunMinElev = 8.0f, g_sunClea
 static int g_fxUnlit = 1;             // --fx-unlit 0|1 (default 1 since 12 Dec 2026): additive effect sprites take no light (metallic 1: no diffuse
                                       // albedo; emission unchanged). Remix lights blended sprites from its volumetric light, so a real sun behind a
                                       // sprite lit its whole quad: square flares and pyreflies (NOTES 57)
+static float g_fxLights = 0.0f;       // --fx-lights k: glowing (baked additive) effects near the camera also light the scene: each cluster of
+                                      // them becomes a sphere light of their summed emission x k (campfire, pyreflies). Off by default.
+static float g_fxLightRadius = 1.5f, g_fxLightMaxDist = 300.0f, g_fxLightMaxArea = 600.0f, g_fxLightMerge = 8.0f; static int g_fxLightMax = 6; static float g_fxLightCap = 400.0f;   /* --fx-light-cap L: no effect light brighter than this (luminance of its radiance, 0 = no cap): the fire's summed emission varies 3x between shots and washed out the Yuna close-up */
 static float g_fillDome = 0.0f;       // --fill-dome k: a 3D scene without a sky of its own (indoors) gets an even dome light, k x the painted
                                       // light's average level (0.60 0.56 0.50 in "white surface shows" units). Without it such scenes
                                       // have no light at all in the relit / real look. Part of --look real (k = 1).
@@ -1003,7 +1006,14 @@ struct Renderer {
         return true;
     }
     static void Rewind(std::vector<uint32_t>& idx) { for (size_t t = 0; t + 2 < idx.size(); t += 3) std::swap(idx[t + 1], idx[t + 2]); }
-    struct Cached { remixapi_MeshHandle mesh = nullptr; bool sky = false, fxBaked = false; std::vector<float> skyPts; remixapi_LightHandle dome = nullptr; };   // skyPts: world positions (fog stop)
+    struct FxEmit { bool on = false; float pos[3] = {}, rgb[3] = {}; float area = 0; };   // a baked effect mesh's emission: centre, summed rgb x area
+    FxEmit fxEmitLast; std::vector<FxEmit> fxEmits; std::vector<remixapi_LightHandle> fxLightH; int nFxLightLog = 0;
+    void AddFxEmit(const FxEmit& e, const float* xf) {   // xf: 3 x 4 rows, local -> world
+        FxEmit w = e; for (int r = 0; r < 3; r++) w.pos[r] = xf[r * 4] * e.pos[0] + xf[r * 4 + 1] * e.pos[1] + xf[r * 4 + 2] * e.pos[2] + xf[r * 4 + 3];
+        const float det = xf[0] * (xf[5] * xf[10] - xf[6] * xf[9]) - xf[1] * (xf[4] * xf[10] - xf[6] * xf[8]) + xf[2] * (xf[4] * xf[9] - xf[5] * xf[8]);
+        const float s2 = powf(fabsf(det), 2.0f / 3.0f); for (float& v : w.rgb) v *= s2; w.area *= s2; fxEmits.push_back(w);
+    }
+    struct Cached { FxEmit emit; remixapi_MeshHandle mesh = nullptr; bool sky = false, fxBaked = false; std::vector<float> skyPts; remixapi_LightHandle dome = nullptr; };   // skyPts: world positions (fog stop)
     float skyNear = 1e30f;   // this frame: distance from the camera to the nearest sky vertex
     bool fxLastBaked = false;          // MakeFxMesh: the mesh it returned is baked (hue in the vertex colour)
     std::unordered_map<uint64_t, Cached> cache;                          // static draws -> mesh
@@ -1620,6 +1630,7 @@ struct Renderer {
         // S^g when S is small: the ruins' mist (a 0.03..0.11 over B ~ 0.17) rounded to nothing. Un-baked effects use B from the
         // scene (FxBg); an alpha-blended one (fog banks) steps by a (C - B). Faint uniform-colour meshes move brightness from
         // the colour level into the alpha (8 bits of alpha held 1..5 steps).
+        fxEmitLast.on = false;
         const float fxB = (!ui && !fxBakeNext) ? FxBg() : 0.0f; const bool fxBlendA = fxAlphaBlendNext; fxAlphaBlendNext = false;
         const float fxT = fxB > 0 ? FxTexLevel(texId) : 1.0f;   // the material emits the colour level whatever the texture's rgb: fold its mean in here
         if (!ui && g_fxAlphaGamma != 1.0f) {
@@ -1811,7 +1822,7 @@ struct Renderer {
                     uint32_t al = (uint32_t)std::min(255.0f, sqrtf(std::min(1.0f, bright[k] * inv)) * 255.0f + 0.5f);
                     nv[k].color = al << 24 | hueRgb[k];
                 }
-                const uint32_t base = (uint32_t)verts.size(); size_t npiece = 0;
+                const uint32_t base = (uint32_t)verts.size(); size_t npiece = 0; float emRgb[3] = {}, emPos[3] = {}, emW = 0, emArea = 0;
                 verts.insert(verts.end(), nv.begin(), nv.end());
                 for (size_t t = 0; t < nt; t++) {
                     const int N = (int)triN[t]; if (!N) continue;
@@ -1822,6 +1833,14 @@ struct Renderer {
                         uint32_t amax = 0;
                         for (uint32_t x : ia) amax = std::max(amax, nv[x].color >> 24);
                         if (amax == 0) return;
+                        if (g_fxLights > 0) {   // emission of this piece: area x mean emitted rgb
+                            const float* p0 = nv[ia[0]].position; const float* p1 = nv[ia[1]].position; const float* p2 = nv[ia[2]].position; float e1[3], e2[3];
+                            for (int r = 0; r < 3; r++) { e1[r] = p1[r] - p0[r]; e2[r] = p2[r] - p0[r]; }
+                            const float cx = e1[1] * e2[2] - e1[2] * e2[1], cy = e1[2] * e2[0] - e1[0] * e2[2], cz = e1[0] * e2[1] - e1[1] * e2[0];
+                            const float ar = 0.5f * sqrtf(cx * cx + cy * cy + cz * cz); float w = 0;
+                            for (int c = 0; c < 3; c++) { const float m = (E[ia[0] * 3 + c] + E[ia[1] * 3 + c] + E[ia[2] * 3 + c]) / 3; emRgb[c] += m * ar; w += m; }
+                            w *= ar; for (int r = 0; r < 3; r++) emPos[r] += w * (p0[r] + p1[r] + p2[r]) / 3; emW += w; emArea += ar;
+                        }
                         auto& g = groups[0xFFFu | L << 12 | 1u << 18];   // white material (hue per vertex) at level L; bit 18 -> mode 0x400000
                         g.push_back(base + ia[0]); g.push_back(base + ia[1]); g.push_back(base + ia[2]); npiece++;
                     };
@@ -1830,6 +1849,7 @@ struct Renderer {
                         if (j < N - i - 1) piece(gi(i + 1, j), gi(i + 1, j + 1), gi(i, j + 1));
                     }
                 }
+                if (emW > 0) { fxEmitLast.on = true; fxEmitLast.area = emArea; for (int r = 0; r < 3; r++) { fxEmitLast.pos[r] = emPos[r] / emW; fxEmitLast.rgb[r] = emRgb[r]; } }
                 if (nFxSurfLog++ < 60) Log("fx bake: tex %u, %zu triangles (%zu degenerate) -> %zu pieces, max %.2f -> level %u (%.2f), %zu surfaces%s", texId, nt,
                                            ndegen, npiece, emax, L, BakeLevel(L), groups.size(), dt ? "" : " (no texture)");
             }
@@ -1932,9 +1952,38 @@ struct Renderer {
         return ib && ib->usage == 2;
     }
     // Turn a frame's draws into instances. Previous frame's skinned meshes are retired (destroyed after the next Present).
+    void DrawFxLights(bool hidden) {   // see g_fxLights. Handles are the hashes: creating a slot's light again updates it.
+        size_t used = 0;
+        if (g_fxLights > 0 && haveCam && !hidden && !fxEmits.empty()) {
+            struct Cl { float pos[3], rgb[3], w; }; std::vector<Cl> cl;
+            for (const FxEmit& e : fxEmits) {
+                const float dx = e.pos[0] - cam.position.x, dy = e.pos[1] - cam.position.y, dz = e.pos[2] - cam.position.z;
+                if (dx * dx + dy * dy + dz * dz > g_fxLightMaxDist * g_fxLightMaxDist || e.area > g_fxLightMaxArea) continue;
+                const float w = 0.2126f * e.rgb[0] + 0.7152f * e.rgb[1] + 0.0722f * e.rgb[2]; if (!(w > 0)) continue;
+                Cl* best = nullptr;
+                for (Cl& c : cl) { float q = 0; for (int r = 0; r < 3; r++) { const float t = c.pos[r] / c.w - e.pos[r]; q += t * t; } if (q < g_fxLightMerge * g_fxLightMerge) { best = &c; break; } }
+                if (!best) { cl.push_back(Cl{}); best = &cl.back(); }
+                for (int r = 0; r < 3; r++) { best->pos[r] += e.pos[r] * w; best->rgb[r] += e.rgb[r]; } best->w += w;
+            }
+            if (cl.size() > (size_t)g_fxLightMax) std::sort(cl.begin(), cl.end(), [](const Cl& a, const Cl& b) { return a.w > b.w; });
+            if (fxLightH.size() < (size_t)g_fxLightMax) fxLightH.resize(g_fxLightMax, nullptr);
+            for (size_t i = 0; i < cl.size() && used < (size_t)g_fxLightMax; i++) {
+                const Cl& c = cl[i]; const float r = g_fxLightRadius, k = g_fxLights * g_lightScale / (4.0f * 3.14159265f * r * r);
+                remixapi_LightInfoSphereEXT sl{}; sl.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_SPHERE_EXT; sl.position = {c.pos[0] / c.w, c.pos[1] / c.w, c.pos[2] / c.w};
+                sl.radius = r; sl.shaping_hasvalue = 0; sl.volumetricRadianceScale = 1;
+                remixapi_LightInfo li{}; li.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO; li.hash = 0xF1A3E0000ULL + used; li.pNext = &sl;
+                li.radiance = {c.rgb[0] * k, c.rgb[1] * k, c.rgb[2] * k}; { const float lum = 0.2126f * li.radiance.x + 0.7152f * li.radiance.y + 0.0722f * li.radiance.z; if (g_fxLightCap > 0 && lum > g_fxLightCap) { const float s = g_fxLightCap / lum; li.radiance.x *= s; li.radiance.y *= s; li.radiance.z *= s; } }
+                remixapi_LightHandle h = nullptr;
+                if (rx.CreateLight(&li, &h) != REMIXAPI_ERROR_CODE_SUCCESS || !h) continue;
+                rx.DrawLightInstance(h); fxLightH[used++] = h;
+                if (nFxLightLog < 16) { nFxLightLog++; Log("fx light %zu of %zu clusters (%zu effects): at %.1f %.1f %.1f, radiance %.3f %.3f %.3f", used, cl.size(), fxEmits.size(), sl.position.x, sl.position.y, sl.position.z, li.radiance.x, li.radiance.y, li.radiance.z); }
+            }
+        }
+        for (size_t i = used; i < fxLightH.size(); i++) if (fxLightH[i]) { rx.DestroyLight(fxLightH[i]); fxLightH[i] = nullptr; }
+    }
     void BuildFrame(const std::vector<Draw>& draws) {
         for (auto h : transient) retired.push_back(h);
-        transient.clear(); insts.clear(); haveCam = false; uiOnly = false; placeholder = false; haveChr = false; skyNear = 1e30f; domeNow = nullptr; g_sunShOn = false;
+        transient.clear(); insts.clear(); haveCam = false; uiOnly = false; placeholder = false; haveChr = false; skyNear = 1e30f; domeNow = nullptr; g_sunShOn = false; fxEmits.clear();
         for (const Draw& d : draws)
             if (IsChrLit(PsHash(d)) && d.psCb.size() >= 421 * 16) {
                 const float* cb = reinterpret_cast<const float*>(d.psCb.data());
@@ -2029,7 +2078,7 @@ struct Renderer {
                     if (fx) FxBackground(verts, m.xf);
                     if (rewind && !c.sky) Rewind(idx);
                     c.mesh = c.dome ? nullptr : fx ? MakeFxMesh(key, verts, idx, m.tex) : MakeMesh(key, verts, idx, skyMat ? skyMat : MaterialFor(m.tex, m.mode | (c.sky ? 2 : 0), m.alphaRef));
-                    c.fxBaked = fx && fxLastBaked;
+                    c.fxBaked = fx && fxLastBaked; if (c.fxBaked) c.emit = fxEmitLast;
                     it = cache.emplace(key, c).first;
                     if (!c.sky && !fx) { float lo[3], hi[3]; WorldExtent(verts, m.xf, lo, hi); for (int r = 0; r < 3; r++) { bmin[r] = std::min(bmin[r], lo[r]); bmax[r] = std::max(bmax[r], hi[r]); } }
                 }
@@ -2047,6 +2096,7 @@ struct Renderer {
                     for (size_t k = 0; k + 2 < q.size(); k += 3) { float dx = q[k] - cam.position.x, dy = q[k + 1] - cam.position.y, dz = q[k + 2] - cam.position.z; best = std::min(best, dx * dx + dy * dy + dz * dz); }
                     skyNear = sqrtf(best); }
                 in.mesh = it->second.mesh; memcpy(in.xf.matrix, m.xf, 48); in.fxBaked = it->second.fxBaked;
+                if (g_fxLights > 0 && it->second.emit.on) AddFxEmit(it->second.emit, m.xf);
                 in.category = (it->second.sky && g_skyCamera) ? REMIXAPI_INSTANCE_CATEGORY_BIT_SKY : 0;
                 in.oneSided = oneSided && !it->second.sky; in.skyOpen = g_skyOpen && it->second.sky;
                 lastSky += it->second.sky; lastStatic++;
@@ -2072,6 +2122,7 @@ struct Renderer {
                 if (!mh) { lastSkip++; continue; }
                 transient.push_back(mh);
                 in.mesh = mh; memcpy(in.xf.matrix, m.xf, 48);
+                if (g_fxLights > 0 && in.fxBaked && fxEmitLast.on) AddFxEmit(fxEmitLast, m.xf);
                 (m.skinned ? lastSkinned : lastStatic)++; lastTris += idx.size() / 3;
             }
             lastAlpha += m.alphaRef > 0;
@@ -2212,6 +2263,7 @@ struct Renderer {
         if (g_skyCamera) { ci.type = REMIXAPI_CAMERA_TYPE_SKY; if (rx.SetupCamera(&ci) != REMIXAPI_ERROR_CODE_SUCCESS) errs++; ci.type = REMIXAPI_CAMERA_TYPE_WORLD; }
         if (rx.SetupCamera(&ci) != REMIXAPI_ERROR_CODE_SUCCESS) errs++;
         if (g_keeper) errs += DrawKeeper();   // never a camera without an instance (see g_keeper)
+        DrawFxLights(hidden);
         if (g_fillDomeTest) domeNow = nullptr;
         if (domeNow && !hidden && rx.DrawLightInstance(domeNow) != REMIXAPI_ERROR_CODE_SUCCESS) errs++;
         if (!domeNow && !hidden && !uiOnly && g_fillDome > 0 && insts.size() > 8) { remixapi_LightHandle fd = FillDome(); if (fd && rx.DrawLightInstance(fd) != REMIXAPI_ERROR_CODE_SUCCESS) errs++; }
@@ -2286,7 +2338,7 @@ struct Renderer {
         if (keeperMat) rx.DestroyMaterial(keeperMat);
         keeper = nullptr; keeperMat = nullptr; keeperFailed = false;
         transient.clear(); retired.clear(); cache.clear(); mats.clear(); ddsOf.clear(); insts.clear(); haveCam = false;
-        if (fillDome) { rx.DestroyLight(fillDome); fillDome = nullptr; } fillDomeTried = false; for (auto h : skyDomes) rx.DestroyLight(h); skyDomes.clear(); skyDomeOf.clear(); domeNow = nullptr; skyBase.clear(); skyLayerIs.clear();
+        for (auto& h : fxLightH) if (h) { rx.DestroyLight(h); h = nullptr; } if (fillDome) { rx.DestroyLight(fillDome); fillDome = nullptr; } fillDomeTried = false; for (auto h : skyDomes) rx.DestroyLight(h); skyDomes.clear(); skyDomeOf.clear(); domeNow = nullptr; skyBase.clear(); skyLayerIs.clear();
     }
 };
 
@@ -2719,6 +2771,12 @@ int main(int argc, char** argv) {
         if (a == "--sun-sat" && i + 1 < argc) { g_sunSat = (float)atof(argv[++i]); continue; }
         if (a == "--fill-dome" && i + 1 < argc) { g_fillDome = (float)atof(argv[++i]); continue; }
         if (a == "--fill-dome-test") { g_fillDomeTest = true; continue; }
+        if (a == "--fx-lights" && i + 1 < argc) { g_fxLights = (float)atof(argv[++i]); continue; }
+        if (a == "--fx-light-radius" && i + 1 < argc) { g_fxLightRadius = (float)atof(argv[++i]); continue; }
+        if (a == "--fx-light-dist" && i + 1 < argc) { g_fxLightMaxDist = (float)atof(argv[++i]); continue; }
+        if (a == "--fx-light-area" && i + 1 < argc) { g_fxLightMaxArea = (float)atof(argv[++i]); continue; }
+        if (a == "--fx-light-merge" && i + 1 < argc) { g_fxLightMerge = (float)atof(argv[++i]); continue; }
+        if (a == "--fx-light-max" && i + 1 < argc) { g_fxLightMax = atoi(argv[++i]); continue; } if (a == "--fx-light-cap" && i + 1 < argc) { g_fxLightCap = (float)atof(argv[++i]); continue; }
         if (a == "--capture" && i + 1 < argc) capPath = argv[++i];
         else if (a == "--live") live = true;
         else if (a == "--window" && i + 1 < argc) sscanf(argv[++i], "%dx%d", &winW, &winH);   // e.g. 1920x1080
