@@ -136,11 +136,19 @@ static void DomeIrr(const float n[3], float e[3]) {
     const float a[9] = {1.0f, 2.0f / 3, 2.0f / 3, 2.0f / 3, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f};   // cosine lobe / pi
     for (int k = 0; k < 3; k++) { float s = 0; for (int i = 0; i < 9; i++) s += a[i] * b[i] * g_domeSh[i][k]; e[k] = s > 0 ? s : 0; }
 }
+// --look painted|relit. painted: the scenery shows the game's painted light (vertex colours whole) as emission and the
+// characters carry the game's character light; lights and the sky add to that. relit: the baked light is divided out and
+// lights.ini lights the scene (the look until 12 Dec 2026).
+static void ApplyLook(bool painted);
 static bool g_vcFitLum = false;     // --vc-fit-lum: divide by the fit's luminance only (keeps the baked hue: warm twice under the
                                      // warm key); default per channel (runs/tune-48/50: chroma 4.4 -> 4.1)
 static float g_vcFitL[3] = {-0.75f, 0.08f, -0.65f};   // --vc-fit lx ly lz ar ag ab kr kg kb: towards the baked key light,
 static float g_vcFitA[3] = {0.49f, 0.46f, 0.42f};     // ambient and key colours (captures 1000/1350/1820 agree)
 static float g_vcFitK[3] = {0.73f, 0.58f, 0.31f};
+static void ApplyLook(bool p) {
+    const float A[3] = {p ? 1.0f : 0.49f, p ? 1.0f : 0.46f, p ? 1.0f : 0.42f}, K[3] = {p ? 0.0f : 0.73f, p ? 0.0f : 0.58f, p ? 0.0f : 0.31f};
+    memcpy(g_vcFitA, A, sizeof(A)); memcpy(g_vcFitK, K, sizeof(K)); g_vcGamma = p ? 1.4f : 1.0f; g_envAmbient = p ? 2.3f : 0.0f; g_chrLight = p ? 1 : 0; g_vcDome = p ? 0.0f : 1.0f;
+}
 static bool g_skyCamera = false;    // --sky-camera: SKY category (Remix hides those from ray tracing; for capture tools)
 static bool g_skyBake = true;        // --no-sky-bake. The sky dome (PS f4ee4b33, phyreuvanimationshader) as the game shows it:
                                      // x = sat(tex cb63 COLOR (cb65 + 1) cb53), y = min(0.3 x + x^0.588, 1), out = 0.5 - 0.5 cos(pi y);
@@ -2575,6 +2583,7 @@ int main(int argc, char** argv) {
     DisableProcessWindowsGhosting();   // 11 Dec 2026: a click on the windowed picture got it marked Not Responding (white ghost window over it for good)
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     std::string capPath, runtime; double seconds = -1; int shotFrame = 0; bool live = false; int winW = 0, winH = 0;
+    ApplyLook(true);   // default since 12 Dec 2026 (NOTES 49-51); --look relit gives the look before, later options override single values
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         // Options handled ahead of the chain below (MSVC limits how deep an else-if chain may nest).
@@ -2582,12 +2591,7 @@ int main(int argc, char** argv) {
         if (a == "--chr-light-gain" && i + 1 < argc) { g_chrLightGain = (float)atof(argv[++i]); continue; }
         if (a == "--chr-light-gamma" && i + 1 < argc) { g_chrLightGamma = (float)atof(argv[++i]); continue; }
         if (a == "--chr-light-max" && i + 1 < argc) { g_chrLightMax = (float)atof(argv[++i]); continue; }
-        if (a == "--look" && i + 1 < argc) {   // painted: the game's painted light as the base (NOTES 49); relit: lights.ini lights the scene
-            const bool p = std::string(argv[++i]) == "painted";
-            const float A[3] = {p ? 1.0f : 0.49f, p ? 1.0f : 0.46f, p ? 1.0f : 0.42f}, K[3] = {p ? 0.0f : 0.73f, p ? 0.0f : 0.58f, p ? 0.0f : 0.31f};
-            memcpy(g_vcFitA, A, sizeof(A)); memcpy(g_vcFitK, K, sizeof(K)); g_vcGamma = p ? 1.4f : 1.0f; g_envAmbient = p ? 2.3f : 0.0f; g_chrLight = p ? 1 : 0; g_vcDome = p ? 0.0f : 1.0f;
-            continue;
-        }
+        if (a == "--look" && i + 1 < argc) { ApplyLook(std::string(argv[++i]) == "painted"); continue; }
         if (a == "--capture" && i + 1 < argc) capPath = argv[++i];
         else if (a == "--live") live = true;
         else if (a == "--window" && i + 1 < argc) sscanf(argv[++i], "%dx%d", &winW, &winH);   // e.g. 1920x1080
