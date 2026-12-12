@@ -1,6 +1,6 @@
 """Normal and roughness maps for exported textures with Kim2091's PBRify Remix models (CC0).
 
-    <python with CUDA torch and spandrel> pbrify_ffx.py <PBRify Models dir> <src dir with <hash>.png> <out dir> [hashes ...]
+    <python with CUDA torch and spandrel> pbrify_ffx.py <PBRify Models dir> <src dir with <hash>.png> <out dir> [hashes ... | @list.tsv]
 
 Writes <hash>_normal_dx.png (DirectX tangent space) and <hash>_roughness.png into <out dir>, as PBRify's chain names
 them. Differences from the chain, for this game's textures:
@@ -22,6 +22,8 @@ PAD, TILE, OVERLAP = 32, 1024, 64
 def main():
     models, src_dir, out_dir, names = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
     os.makedirs(out_dir, exist_ok=True)
+    if names and names[0].startswith('@'):   # @file: hashes in the first column, in the order to work through (a header line 'hash' is skipped)
+        names = [l.split('\t')[0].strip() for l in open(names[0][1:], encoding='utf-8') if l.strip() and not l.startswith('hash')]
     if not names:
         names = sorted(f[:-4] for f in os.listdir(src_dir) if f.lower().endswith('.png'))
     dev = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
