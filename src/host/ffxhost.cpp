@@ -106,6 +106,14 @@ static std::vector<ResLight> g_resLights;   // lights.ini sphere lights (x light
 static bool g_vcLights = false;              // --vc-lights: residual also divides by the sphere lights (default off since runs/tune-35..38:
                                             // the modelled fire darkened the ground's albedo more than Remix's fire relit it)
 static float g_vcLightUnits = 1.5f;         // --vc-light-units u: fit units per "white surface shows" unit (fit K 0.60 / key 0.40)       // --vc-const k: environment residual forced to k (diagnosis)
+// Characters lit as the game lights them, inside their material (12 Dec 2026). phyrechrlitshader: colour = texture x
+// (GlobalAmbient + CharacterAmbient + Shade x coeff + sum of 3 lights: colour x (0.5 n.l + 0.5)^2). As Remix distant lights
+// those three also lit the scenery (from the wrong side) and washed hair and skin out. Here the sum goes into the vertex
+// colour (display value / g_chrLightMax, then ^2.2 because Remix multiplies in linear) and the material emits texture x it.
+static int g_chrLight = 0;           // --chr-light N: 1 = albedo and emission carry the game's light, 2 = emission only (albedo = texture)
+static float g_chrLightGain = 2.3f;  // --chr-light-gain k: emission for a light sum of 1 (as the scenery's --env-ambient)
+static float g_chrLightGamma = 1.4f; // --chr-light-gamma g: the exponent of that encoding. Yuna close-up (capture-01820), face / rock against the game: 2.2 too dark and orange, 1.0 flat and bright, 1.4 with gain 2.3 within 2 % (NOTES 50)
+static float g_chrLightMax = 1.6f;   // --chr-light-max m: light sums above m are clipped
 static float g_envAmbient = 0.0f;   // --env-ambient k: the scenery emits texture x vertex colour x k: the flat ambient part of the game's baked light
                                     // (fit: 0.47 0.45 0.41), which no Remix light supplies (a wide distant light has no effect, 12 Dec 2026)
 static float g_roughness = 0.7f;   // --roughness r: opaque materials' roughness
@@ -805,6 +813,20 @@ static const char* BuildVerts(const Scene& sc, const Draw& d, const DrawMeta& m,
         if (m.skinned && !m.vertexColor && fabsf(g_chrAlbedo - 1.0f) > 1e-3f) {   // character albedo scale rides in the vertex colour (TFactor is ignored)
             uint32_t g = (uint32_t)std::min(255.0f, std::max(0.0f, g_chrAlbedo * 255.0f + 0.5f)); v.color = 0xFF000000u | g << 16 | g << 8 | g;
         }
+        if (m.skinned && g_chrLight) {   // the game's light on the character, see g_chrLight
+            float L[3] = {0.6f, 0.6f, 0.6f};
+            if (d.psCb.size() >= 421 * 16) {
+                const float* cb = reinterpret_cast<const float*>(d.psCb.data());
+                for (int c3 = 0; c3 < 3; c3++) L[c3] = cb[26 * 4 + c3] + cb[30 * 4 + c3] + cb[31 * 4 + c3] * cb[31 * 4 + 3];
+                for (int i = 0; i < 3; i++) {
+                    const float* dir = cb + (415 + i * 2) * 4; const float* col = dir + 4;
+                    float h = 0.5f * (dir[0] * N[0] + dir[1] * N[1] + dir[2] * N[2]) + 0.5f; h *= h;
+                    for (int c3 = 0; c3 < 3; c3++) L[c3] += col[c3] * h;
+                }
+            }
+            uint32_t q[3]; for (int c3 = 0; c3 < 3; c3++) q[c3] = (uint32_t)(powf(std::min(1.0f, std::max(0.0f, L[c3] / g_chrLightMax)), g_chrLightGamma) * 255.0f + 0.5f);
+            v.color = 0xFF000000u | q[0] << 16 | q[1] << 8 | q[2];
+        }
         if (vcol.ok) {
             float c[4]; Fetch(vcol, src[k], c);
             if (k == 0) g_fxHdr.assign(verts.size() * 4, 0.0f);
@@ -1460,6 +1482,7 @@ struct Renderer {
         }
         if ((mode & 0x100000) && !(mode & 6) && g_chrAmbient > 0 && mi.albedoTexture) {   // character ambient (see g_chrAmbient)
             mi.emissiveTexture = mi.albedoTexture; mi.emissiveIntensity = g_chrAmbient; mi.emissiveColorConstant = {1, 1, 1};
+            if (g_chrLight) { mi.emissiveIntensity = g_chrLightGain * powf(g_chrLightMax, g_chrLightGamma); const float hk[2] = {mi.emissiveIntensity, (float)g_chrLight}; mi.hash = Fnv(hk, sizeof(hk), mi.hash); }
         }
         if (!(mode & 0x900007) && g_envAmbient > 0 && mi.albedoTexture) {   // opaque scenery: not character, water, blend, sky, effect
             mi.emissiveTexture = mi.albedoTexture; mi.emissiveIntensity = g_envAmbient; mi.emissiveColorConstant = {1, 1, 1}; mi.hash = Fnv(&g_envAmbient, 4, mi.hash);
@@ -2131,6 +2154,13 @@ struct Renderer {
                 be.textureAlphaOperation = 3; be.textureAlphaArg1Source = 1; be.textureAlphaArg2Source = 2;   // Modulate
                 be.alphaTestCompareOp = 7; be.isVertexColorBakedLighting = vcm == 2; be.tFactor = 0xFFFFFFFF;
                 ii.pNext = &be;
+            } else if (in.skinned && g_chrLight) {   // the vertex colour is the game's light on the character
+                be.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_BLEND_EXT; be.alphaBlendEnabled = in.blend;
+                be.srcColorBlendFactor = in.blend ? 6 : 1; be.dstColorBlendFactor = in.blend ? 7 : 0; be.colorBlendOp = 0; be.srcAlphaBlendFactor = 1; be.dstAlphaBlendFactor = 0; be.writeMask = 0xF;
+                be.textureColorOperation = g_chrLight == 2 ? 1 : 3; be.textureColorArg1Source = 1; be.textureColorArg2Source = 2;
+                be.textureAlphaOperation = 1; be.textureAlphaArg1Source = 1; be.textureAlphaArg2Source = 2;
+                be.alphaTestCompareOp = 7; be.tFactor = 0xFFFFFFFF;
+                ii.pNext = &be;
             } else if (in.skinned && fabsf(g_chrAlbedo - 1.0f) > 1e-3f) {   // character: albedo = texture x vertex colour k (k <= 1, see g_chrOp)
                 uint32_t g = (uint32_t)std::min(255.0f, std::max(0.0f, g_chrAlbedo * 127.5f + 0.5f));
                 be.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_BLEND_EXT; be.alphaBlendEnabled = 0;
@@ -2208,7 +2238,7 @@ struct Lights {
     void ClearChr() { for (auto h : chrHandles) rx.DestroyLight(h); chrHandles.clear(); chrValid = false; }
     void Clear() { for (auto h : handles) rx.DestroyLight(h); handles.clear(); ClearChr(); }
     void UpdateChr(const float* set) {   // set: 3 x (dir[3], colour[3]); nullptr = keep the last
-        if (chrScale <= 0 || !set) return;
+        if (g_chrLight) { if (!chrHandles.empty()) ClearChr(); return; }   // the characters carry their light themselves
         bool same = chrValid; for (int i = 0; i < 18 && same; i++) same = fabsf(set[i] - chrLast[i]) < 1e-3f;
         if (same) return;
         ClearChr(); memcpy(chrLast, set, sizeof(chrLast)); chrValid = true;
@@ -2547,6 +2577,17 @@ int main(int argc, char** argv) {
     std::string capPath, runtime; double seconds = -1; int shotFrame = 0; bool live = false; int winW = 0, winH = 0;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
+        // Options handled ahead of the chain below (MSVC limits how deep an else-if chain may nest).
+        if (a == "--chr-light" && i + 1 < argc) { g_chrLight = atoi(argv[++i]); continue; }
+        if (a == "--chr-light-gain" && i + 1 < argc) { g_chrLightGain = (float)atof(argv[++i]); continue; }
+        if (a == "--chr-light-gamma" && i + 1 < argc) { g_chrLightGamma = (float)atof(argv[++i]); continue; }
+        if (a == "--chr-light-max" && i + 1 < argc) { g_chrLightMax = (float)atof(argv[++i]); continue; }
+        if (a == "--look" && i + 1 < argc) {   // painted: the game's painted light as the base (NOTES 49); relit: lights.ini lights the scene
+            const bool p = std::string(argv[++i]) == "painted";
+            const float A[3] = {p ? 1.0f : 0.49f, p ? 1.0f : 0.46f, p ? 1.0f : 0.42f}, K[3] = {p ? 0.0f : 0.73f, p ? 0.0f : 0.58f, p ? 0.0f : 0.31f};
+            memcpy(g_vcFitA, A, sizeof(A)); memcpy(g_vcFitK, K, sizeof(K)); g_vcGamma = p ? 1.4f : 1.0f; g_envAmbient = p ? 2.3f : 0.0f; g_chrLight = p ? 1 : 0; g_vcDome = p ? 0.0f : 1.0f;
+            continue;
+        }
         if (a == "--capture" && i + 1 < argc) capPath = argv[++i];
         else if (a == "--live") live = true;
         else if (a == "--window" && i + 1 < argc) sscanf(argv[++i], "%dx%d", &winW, &winH);   // e.g. 1920x1080
