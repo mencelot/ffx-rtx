@@ -1219,7 +1219,8 @@ struct Renderer {
     // Sky shaders the bake knows: 1 = phyreuvanimationshader f4ee4b33 (intro dome), 2 = the default lit shader a879989d
     // (Submerged Ruins: dome + two blended haze sheets, vertex colours 0.04..0.22, fogged at FogLimit; NOTES 33).
     // e36e365d: f4ee4b33 with the scene fog (Besaid beach: the sky is four quarter domes, 3759 wide and 2121 high each; NOTES 68).
-    static bool Sky1Fog(uint64_t ps) { return ps == 0xe36e365d877d53b7ULL; }
+    // 4fa82b53: e36e365d with the fog amount per vertex (Besaid valley: one whole dome, alpha blended, 3990 wide and 1379 high, the scene's only sky).
+    static bool Sky1Fog(uint64_t ps) { return ps == 0xe36e365d877d53b7ULL || ps == 0x4fa82b53c714ca0aULL; }
     static bool Sky1Ps(uint64_t ps) { return ps == 0xf4ee4b33991208dbULL || Sky1Fog(ps); }
     // A part of a kind 1 sky: sky sized, or wide and tall (a quarter of a dome is under kSkyExtent). The shader also scrolls textures on scenery.
     static bool SkySized1(const std::vector<remixapi_HardcodedVertex>& v, const float* xf) {
@@ -1254,6 +1255,7 @@ struct Renderer {
     // The game leaves out the sky parts that are out of view (Besaid beach: four quarter domes). The dome is built from every part seen
     // in this scene, and stays the scene's sky light on frames that draw none. A new scene: none of a frame's static draws were in the frame before.
     std::vector<std::pair<uint64_t, Draw>> sky1Seen; uint64_t sky1BakedKey = 0; remixapi_LightHandle sky1Baked = nullptr; bool sky1Here = false;
+    bool sky1Blend = false;   // this scene's kind 1 sky is alpha blended parts: it draws no opaque one (Besaid valley)
     std::set<uint64_t> prevStatic; bool sameScene = false; int nSceneLog = 0, nSky1Log = 0, nGroundLog = 0;
     void UseDome(remixapi_LightHandle h, bool kind1) {   // this frame's sky light, and what the host derives from it (sun, the dome's light in the vertex colours)
         domeNow = h;
@@ -2241,7 +2243,7 @@ struct Renderer {
                 for (uint64_t k : nowKeys) if (prevStatic.count(k)) { sameScene = true; break; }
                 if (!sameScene && !prevStatic.empty()) {
                     if (nSceneLog++ < 40) Log("scene change (%zu static draws, none known): %zu sky parts dropped", nowKeys.size(), sky1Seen.size());
-                    sky1Seen.clear(); sky1Baked = nullptr; sky1BakedKey = 0;
+                    sky1Seen.clear(); sky1Baked = nullptr; sky1BakedKey = 0; sky1Blend = false;
                     fitKeys.clear(); fitSum = LightFit(); sceneFrames = 0; fitFrozen = false; g_sunFitOn = false;
                 }
                 sceneFrames++;
@@ -2273,20 +2275,28 @@ struct Renderer {
                 }
         skyOpaque1.clear(); skyDome1Key = 0; const bool hadDomeSh = g_domeShOn; sky1Here = false;
         if (g_skyBake && g_skyDome && g_skyDome1) {
-            for (const Draw& d : draws) {
-                if (!Sky1Ps(PsHash(d)) || d.r.blendEnable || !sc.IsMain3D(d) || d.psCb.size() < 67 * 16) continue;
-                DrawMeta lm; GetMeta(sc, d, lm); if (lm.skinned || UsesDynamic(sc, d)) continue;
-                uint64_t sk = StaticKey(sc, d, lm);
-                auto e = skyLayerIs.find(sk);
-                if (e == skyLayerIs.end()) {   // the shader also scrolls textures on ordinary scenery: only sky sized draws
-                    std::vector<remixapi_HardcodedVertex> lv; std::vector<uint32_t> li; std::vector<float> keep = g_fxHdr;
-                    const char* err = BuildVerts(sc, d, lm, lv, li); g_fxHdr.swap(keep);
-                    e = skyLayerIs.emplace(sk, !err && SkySized1(lv, lm.xf)).first;
+            // Opaque parts first. A scene that draws no opaque part takes its alpha blended sky sized draws as the sky (Besaid valley: seen
+            // 12 Dec 2026 with an even grey fill light and no sun). The intro's blended cloud sheet is a layer over its opaque dome, never a part.
+            for (int pass = 0; pass < 2; pass++) {
+                if (pass == 1 && (sky1Here || (!sky1Seen.empty() && !sky1Blend))) break;
+                for (const Draw& d : draws) {
+                    if (!Sky1Ps(PsHash(d)) || (pass == 1) != (d.r.blendEnable != 0) || !sc.IsMain3D(d) || d.psCb.size() < 67 * 16) continue;
+                    if (pass == 1 && std::find(skyLayers.begin(), skyLayers.end(), &d) != skyLayers.end()) continue;
+                    DrawMeta lm; GetMeta(sc, d, lm); if (lm.skinned || UsesDynamic(sc, d)) continue;
+                    uint64_t sk = StaticKey(sc, d, lm);
+                    auto e = skyLayerIs.find(sk);
+                    if (e == skyLayerIs.end()) {   // the shader also scrolls textures on ordinary scenery: only sky sized draws
+                        std::vector<remixapi_HardcodedVertex> lv; std::vector<uint32_t> li; std::vector<float> keep = g_fxHdr;
+                        const char* err = BuildVerts(sc, d, lm, lv, li); g_fxHdr.swap(keep);
+                        e = skyLayerIs.emplace(sk, !err && SkySized1(lv, lm.xf)).first;
+                    }
+                    if (!e->second) continue;
+                    if (pass == 0 && sky1Blend) { sky1Seen.clear(); sky1Blend = false; sky1Baked = nullptr; sky1BakedKey = 0; }   // an opaque part after all
+                    if (pass == 1) sky1Blend = true;
+                    sky1Here = true; bool known = false;
+                    for (auto& s : sky1Seen) if (s.first == sk) { s.second = d; known = true; break; }
+                    if (!known) { sky1Seen.emplace_back(sk, d); if (nSky1Log++ < 40) Log("sky part %zu of this scene: draw seq %u ps %016llx%s (the dome light is rebuilt from all of them)", sky1Seen.size(), d.r.seq, (unsigned long long)PsHash(d), pass ? ", alpha blended" : ""); }
                 }
-                if (!e->second) continue;
-                sky1Here = true; bool known = false;
-                for (auto& s : sky1Seen) if (s.first == sk) { s.second = d; known = true; break; }
-                if (!known) { sky1Seen.emplace_back(sk, d); if (nSky1Log++ < 40) Log("sky part %zu of this scene: draw seq %u ps %016llx (the dome light is rebuilt from all of them)", sky1Seen.size(), d.r.seq, (unsigned long long)PsHash(d)); }
             }
             if (sky1Here) for (auto& s : sky1Seen) { skyOpaque1.push_back(&s.second); skyDome1Key = Fnv(&s.first, 8, skyDome1Key) | 1; }
         }
@@ -2347,9 +2357,9 @@ struct Renderer {
                 { int32_t q[3]; for (int c = 0; c < 3; c++) q[c] = (int32_t)lroundf(scl[c] * 1024.0f); key = Fnv(q, sizeof(q), key); }
                 if (rewind) { const uint8_t w = 1; key = Fnv(&w, 1, key); }
                 bool part1 = false;   // a part of the kind 1 sky (found before the loop)
-                if (sky1Here && !fx && !d.r.blendEnable && Sky1Ps(PsHash(d))) { auto e1 = skyLayerIs.find(StaticKey(sc, d, m)); part1 = e1 != skyLayerIs.end() && e1->second; }
+                if (sky1Here && !fx && (!d.r.blendEnable || sky1Blend) && Sky1Ps(PsHash(d))) { auto e1 = skyLayerIs.find(StaticKey(sc, d, m)); part1 = e1 != skyLayerIs.end() && e1->second; }
                 if (skyLayerKey && !fx && !d.r.blendEnable && Sky1Ps(PsHash(d))) key = Fnv(&skyLayerKey, 8, key);   // dome bakes carry the layer
-                if (skyDome1Key && !fx && !d.r.blendEnable && Sky1Ps(PsHash(d))) key = Fnv(&skyDome1Key, 8, key);
+                if (skyDome1Key && !fx && (!d.r.blendEnable || part1) && Sky1Ps(PsHash(d))) key = Fnv(&skyDome1Key, 8, key);
                 if (g_domeShOn && g_vcDome > 0 && !fx && !Sky1Ps(PsHash(d))) { uint64_t q = g_domeShKey + (uint64_t)lroundf(g_vcDome * 4096); key = Fnv(&q, 8, key); }   // the residual holds the dome's light
                 const uint64_t baseKey = key; const bool sky2 = !fx && (!d.r.blendEnable || &d == skyBlendDome) && SkyKind(PsHash(d)) == 2;
                 // The blended dome has its own entry whenever it is this frame's dome: the deck draws an opaque dome on some frames and only
@@ -2371,7 +2381,7 @@ struct Renderer {
                     if (!fx && !c.sky && !in.blend && !(m.mode & 0x800000) && m.vertexColor && g_fxHdr.size() == verts.size() * 4) c.fit = FitOf(verts, m.xf, g_fxHdr);
                     if (c.sky && sky2 && g_skyBake && !skyBase.count(baseKey)) { skyBase[baseKey] = true; key = SkyKey2(baseKey); }
                     if (c.sky && sky2 && g_skyBake && g_skyDome) c.dome = BakeSkyDome(d);
-                    if (c.sky && !skyOpaque1.empty() && !fx && !d.r.blendEnable && SkyKind(PsHash(d)) == 1) {   // one bake for all the parts
+                    if (c.sky && !skyOpaque1.empty() && !fx && (!d.r.blendEnable || part1) && SkyKind(PsHash(d)) == 1) {   // one bake for all the parts
                         const uint64_t bk = Fnv(&skyLayerKey, 8, skyDome1Key);
                         if (sky1Baked && sky1BakedKey == bk) c.dome = sky1Baked;
                         else { c.dome = BakeSkyDome(d); if (c.dome) { sky1Baked = c.dome; sky1BakedKey = bk; } }
