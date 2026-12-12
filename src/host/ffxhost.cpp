@@ -153,7 +153,7 @@ static bool g_domeShOn = false; static float g_domeSh[9][3]; static uint64_t g_d
 // sky alone puts on a surface facing it, in the sky's colour on that side. No sky dome (indoors) or no clear side: no sun.
 // --sun-angle deg: its width (soft shadows); --sun-min-elev deg: lowest height above the horizon.
 // --look real: relit + this sun + lights-real.ini + the PBR maps of ..\pbr\dds-all + specular on (the game's own look has none).
-static float g_sunAuto = 0.0f, g_sunAngle = 2.0f, g_sunMinElev = 8.0f, g_sunClear = 0.12f; static bool g_sunShOn = false; static float g_sunSh[9][3]; static uint64_t g_sunShKey = 0;
+static float g_sunAuto = 0.0f, g_sunAngle = 2.0f, g_sunMinElev = 8.0f, g_sunClear = 0.12f, g_sunSide = 0.25f; static bool g_sunShOn = false; static float g_sunSh[9][3]; static uint64_t g_sunShKey = 0;
 static int g_fxUnlit = 1;             // --fx-unlit 0|1 (default 1 since 12 Dec 2026): additive effect sprites take no light (metallic 1: no diffuse
                                       // albedo; emission unchanged). Remix lights blended sprites from its volumetric light, so a real sun behind a
                                       // sprite lit its whole quad: square flares and pyreflies (NOTES 57)
@@ -2637,7 +2637,11 @@ struct Lights {
         auto lum = [](const float* c) { return 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2]; };
         const float l0 = lum(g_sunSh[0]); float d[3] = {lum(g_sunSh[3]), lum(g_sunSh[1]) - 0.866f * l0, lum(g_sunSh[2])};
         float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-        if (l0 <= 0 || len < g_sunClear * l0) { Log("lights: sun from the sky: no clear bright side (%.3f of the sky's level), no sun", l0 > 0 ? len / l0 : 0.0f); return; }
+        // A sky that is brighter towards the horizon all round (Besaid beach: blue above a band of white clouds, no sun in the texture) has a long d
+        // that points down, and what is left sideways is noise: raised to the lowest sun height it gave a low blue "sun" from another side with each bake.
+        const float side = sqrtf(d[0] * d[0] + d[2] * d[2]);
+        if (l0 <= 0 || len < g_sunClear * l0 || (d[1] < 0 && side < g_sunSide * l0)) { Log("lights: sun from the sky: no clear bright side (%.3f of the sky's level, sideways %.3f, up %.3f), no sun", l0 > 0 ? len / l0 : 0.0f, l0 > 0 ? side / l0 : 0.0f, l0 > 0 ? d[1] / l0 : 0.0f); return; }
+        const float sideShare = side / l0, upShare = d[1] / l0;
         for (float& v : d) v /= len;
         const float minY = sinf(g_sunMinElev / 57.29578f);
         if (d[1] < minY) { float hl = sqrtf(d[0] * d[0] + d[2] * d[2]); if (hl > 1e-5f) { float k = sqrtf(1 - minY * minY) / hl; d[0] *= k; d[2] *= k; } else d[0] = sqrtf(1 - minY * minY); d[1] = minY; }
@@ -2649,7 +2653,7 @@ struct Lights {
         remixapi_LightInfo li{}; li.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO; li.hash = 0x5C17000ULL ^ g_sunShKey; li.pNext = &dl;
         li.radiance = {e[0] * g, e[1] * g, e[2] * g};
         if (rx.CreateLight(&li, &sunHandle) != REMIXAPI_ERROR_CODE_SUCCESS) sunHandle = nullptr;
-        Log("lights: sun from the sky: light comes from (%.2f %.2f %.2f), %.1f deg up, colour %.3f %.3f %.3f x %.2f, clear side %.2f", d[0], d[1], d[2], asinf(d[1]) * 57.29578f, e[0], e[1], e[2], g_sunAuto, len / l0);
+        Log("lights: sun from the sky: light comes from (%.2f %.2f %.2f), %.1f deg up, colour %.3f %.3f %.3f x %.2f, clear side %.2f (sideways %.3f, up %.3f)", d[0], d[1], d[2], asinf(d[1]) * 57.29578f, e[0], e[1], e[2], g_sunAuto, len / l0, sideShare, upShare);
     }
     void Clear() { for (auto h : handles) rx.DestroyLight(h); handles.clear(); ClearChr(); ClearSun(); }
     void UpdateChr(const float* set) {   // set: 3 x (dir[3], colour[3]); nullptr = keep the last
