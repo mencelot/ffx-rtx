@@ -111,6 +111,8 @@ static float g_vcLightUnits = 1.5f;         // --vc-light-units u: fit units per
 // those three also lit the scenery (from the wrong side) and washed hair and skin out. Here the sum goes into the vertex
 // colour (display value / g_chrLightMax, then ^2.2 because Remix multiplies in linear) and the material emits texture x it.
 static int g_chrLight = 0;           // --chr-light N: 1 = albedo and emission carry the game's light, 2 = emission only (albedo = texture)
+static int g_chrCutout = 1;          // --chr-cutout 0|1: character draws that discard below a threshold AND blend (hair: Tidus all of it, Yuna the tips)
+                                     // go as an opaque cut-out at that threshold. As blended surfaces they lost the character light: dark, speckled hair (NOTES 51)
 static float g_chrLightGain = 2.3f;  // --chr-light-gain k: emission for a light sum of 1 (as the scenery's --env-ambient)
 static float g_chrLightGamma = 1.4f; // --chr-light-gamma g: the exponent of that encoding. Yuna close-up (capture-01820), face / rock against the game: 2.2 too dark and orange, 1.0 flat and bright, 1.4 with gain 2.3 within 2 % (NOTES 50)
 static float g_chrLightMax = 1.6f;   // --chr-light-max m: light sums above m are clipped
@@ -225,6 +227,8 @@ static bool g_effects = true;       // --no-effects: skip the additive effect dr
 // only (rtx.enableCullingInSecondaryRays is off), so shadows and bounce light still see both sides. --cull-flip reverses
 // the winding rule (diagnosis).
 static int g_cull = 1; static bool g_cullFlip = false;
+static int g_chrHairCull = 1;   // --chr-hair-cull 0|1|2: alpha tested character draws (hair cards) single sided like the game shows them; 2 = with the
+                                // winding the other way round. Double sided, the dark back sides of the cards showed as blocky patches (NOTES 51)
 static int g_skyOpen = 0;          // --sky-open N: the emissive sky shell (kind 1 sky, PS f4ee4b33) as an additive blended surface, which shadow
                                     // rays pass: a solid shell blocks the distant fill light and the scenery inside goes dark (12 Dec 2026, intro)
 static bool g_skyLayers = false;    // --sky-layers: also draw the blended horizon/cloud layers of the sky (as emissive they show as a hard slab)
@@ -743,6 +747,7 @@ static void GetMeta(const Scene& sc, const Draw& d, DrawMeta& m, bool effect = f
             if (thr > 0) m.alphaRef = std::min(255, std::max(1, (int)(thr * 255.0f + 0.5f)));
         }
     }
+    if (m.skinned && m.alphaRef > 0 && g_chrCutout) m.mode &= ~1;
     if (!m.skinned && m.vs->world >= 0 && m.vs->world + 48 <= (int)d.vsCb.size()) memcpy(m.xf, d.vsCb.data() + m.vs->world, 48);   // rows 0..2 of World (out = M v)
     if (!m.skinned && g_vertexColor) {
         auto lit = sc.layouts.find(d.r.layoutId);
@@ -823,14 +828,23 @@ static const char* BuildVerts(const Scene& sc, const Draw& d, const DrawMeta& m,
         }
         if (m.skinned && g_chrLight) {   // the game's light on the character, see g_chrLight
             float L[3] = {0.6f, 0.6f, 0.6f};
-            if (d.psCb.size() >= 421 * 16) {
+            // Two constant layouts: lights in cb415..420 with MaterialColour cb404 (71e7c5c2, 371bfa6a, 0be5180e, 8e73dd86,
+            // 58d98ca3, 601751c9, ...), or 7 registers later (5ec2fb2c, bb16fdf9, 1e43bd2b, bfe97ba8: cb422..427, cb411).
+            // AlphaThreshold follows the third light's colour: in its w (offset 6732 / 6844), or, in the variants with
+            // animated face layers (1af20d92, 86ba17c9), after six more registers in an x (6832). The captured buffer is
+            // longer than the shader's, so its size says nothing.
+            const Shader* cps = sc.PS(d);
+            const int at = cps ? cps->alphaThr : -1;
+            const int r3 = at < 12 ? 420 : (at % 16 == 12 ? at / 16 : at / 16 - 7);
+            if (r3 >= 32 && d.psCb.size() >= (size_t)(r3 + 1) * 16) {
                 const float* cb = reinterpret_cast<const float*>(d.psCb.data());
                 for (int c3 = 0; c3 < 3; c3++) L[c3] = cb[26 * 4 + c3] + cb[30 * 4 + c3] + cb[31 * 4 + c3] * cb[31 * 4 + 3];
                 for (int i = 0; i < 3; i++) {
-                    const float* dir = cb + (415 + i * 2) * 4; const float* col = dir + 4;
+                    const float* dir = cb + (r3 - 5 + i * 2) * 4; const float* col = dir + 4;
                     float h = 0.5f * (dir[0] * N[0] + dir[1] * N[1] + dir[2] * N[2]) + 0.5f; h *= h;
                     for (int c3 = 0; c3 < 3; c3++) L[c3] += col[c3] * h;
                 }
+                for (int c3 = 0; c3 < 3; c3++) L[c3] *= cb[(r3 - 16) * 4 + c3];   // MaterialColour (0.753 in the Submerged Ruins, 1 in the intro)
             }
             uint32_t q[3]; for (int c3 = 0; c3 < 3; c3++) q[c3] = (uint32_t)(powf(std::min(1.0f, std::max(0.0f, L[c3] / g_chrLightMax)), g_chrLightGamma) * 255.0f + 0.5f);
             v.color = 0xFF000000u | q[0] << 16 | q[1] << 8 | q[2];
@@ -959,11 +973,13 @@ struct Renderer {
     // counter-clockwise fronts. Remix's front is the clockwise side.
     // Skinned meshes stay double sided unless --cull 2: with the rule applied to them, part of Kimahri's mane went missing
     // (capture 1350) although the game shows it, so their winding needs more than the draw's state (mirrored bones?).
-    static bool OneSided(const Draw& d, bool fx, bool blend, bool skinned, int mode, bool& rewind) {
+    static bool OneSided(const Draw& d, bool fx, bool blend, bool skinned, int mode, int alphaRef, bool& rewind) {
         rewind = false;
-        if (!g_cull || (skinned && g_cull < 2) || fx || blend || d.r.blendEnable || (mode & 0x800000) || (d.r.cull != 2 && d.r.cull != 3)) return false;
+        if (!g_cull || fx || blend || (mode & 0x800000) || (d.r.cull != 2 && d.r.cull != 3)) return false;
+        const bool hair = skinned && alphaRef > 0 && g_chrHairCull;
+        if (!hair && ((skinned && g_cull < 2) || d.r.blendEnable)) return false;
         const bool shownCW = d.r.cull == 3 ? !d.r.frontCCW : d.r.frontCCW != 0;
-        rewind = shownCW == g_cullFlip;
+        rewind = shownCW == (g_cullFlip != (hair && g_chrHairCull == 2));
         return true;
     }
     static void Rewind(std::vector<uint32_t>& idx) { for (size_t t = 0; t + 2 < idx.size(); t += 3) std::swap(idx[t + 1], idx[t + 2]); }
@@ -1925,7 +1941,7 @@ struct Renderer {
             Inst in{}; in.vertexColor = m.vertexColor; in.blend = (m.mode & 1) != 0; in.effect = fx; lastFx += fx; in.skinned = m.skinned;
             float scl[3] = {1, 1, 1};
             if (!m.skinned) { ColumnScales(m.xf, scl); UnscaleXf(m.xf, scl); memcpy(m.scl, scl, sizeof(scl)); }
-            bool rewind = false; const bool oneSided = OneSided(d, fx, in.blend, m.skinned, m.mode, rewind);
+            bool rewind = false; const bool oneSided = OneSided(d, fx, in.blend, m.skinned, m.mode, m.alphaRef, rewind);
             if (!m.skinned && !UsesDynamic(sc, d) && !((m.mode & 0x800000) && g_waterScroll)) {
                 uint64_t key = StaticKey(sc, d, m);
                 { int32_t q[3]; for (int c = 0; c < 3; c++) q[c] = (int32_t)lroundf(scl[c] * 1024.0f); key = Fnv(q, sizeof(q), key); }
@@ -2590,6 +2606,8 @@ int main(int argc, char** argv) {
         if (a == "--chr-light" && i + 1 < argc) { g_chrLight = atoi(argv[++i]); continue; }
         if (a == "--chr-light-gain" && i + 1 < argc) { g_chrLightGain = (float)atof(argv[++i]); continue; }
         if (a == "--chr-light-gamma" && i + 1 < argc) { g_chrLightGamma = (float)atof(argv[++i]); continue; }
+        if (a == "--chr-hair-cull" && i + 1 < argc) { g_chrHairCull = atoi(argv[++i]); continue; }
+        if (a == "--chr-cutout" && i + 1 < argc) { g_chrCutout = atoi(argv[++i]); continue; }
         if (a == "--chr-light-max" && i + 1 < argc) { g_chrLightMax = (float)atof(argv[++i]); continue; }
         if (a == "--look" && i + 1 < argc) { ApplyLook(std::string(argv[++i]) == "painted"); continue; }
         if (a == "--capture" && i + 1 < argc) capPath = argv[++i];
