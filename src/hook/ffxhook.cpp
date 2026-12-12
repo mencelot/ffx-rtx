@@ -63,6 +63,7 @@ struct Config {
     int liveDebugFrame = -1;            // log dynamic VB/IB Map/Unmap and the draws using them for this frame
     bool uiLayer = false;               // live: send the game's 2D layer (REC_UI) and leave its 3D draws out (ui.inc)
     bool uiKeep3D = false;              // ui layer diagnosis: keep the game's 3D draws
+    bool fxMore = true;                 // fxMore=0: the effect shaders added on 12 Dec 2026 (UiFxBlendOk in ui.inc) stay in the 2D layer; use with the host's --no-fx-more
     bool uiDual = false;                // compare runs: the game keeps its own picture, the 2D layer is drawn a second time into a private target (ui.inc)
     int uiDumpEvery = 0;                // write runs\ui-NNNNN.rgba every N frames
 } g_cfg;
@@ -85,6 +86,7 @@ static void LoadConfig() {
         else if (k == "liveDebugFrame") g_cfg.liveDebugFrame = atoi(v.c_str());
         else if (k == "uiLayer") g_cfg.uiLayer = atoi(v.c_str()) != 0;
         else if (k == "uiKeep3D") g_cfg.uiKeep3D = atoi(v.c_str()) != 0;
+        else if (k == "fxMore") g_cfg.fxMore = atoi(v.c_str()) != 0;
         else if (k == "uiDual") g_cfg.uiDual = atoi(v.c_str()) != 0;
         else if (k == "uiDumpEvery") g_cfg.uiDumpEvery = atoi(v.c_str());
         else if (k == "captureFrames") {

@@ -15,10 +15,11 @@ import sys, os, struct, pathlib, time
 from multiprocessing import Pool
 import numpy as np
 
-# material: (roughness level, bump strength, metal)
+# material: (roughness level, bump strength, metal). Metal below 1 (version 4): the game's iron is painted, worn plate. As pure metal
+# it shows only what it reflects, and under a night sky that is nothing: the salvage ship's deck came out as black tiles.
 MATERIALS = {
     "dirt": (0.92, 0.80, 0), "sand": (0.90, 0.55, 0), "rock": (0.86, 1.00, 0), "stone_masonry": (0.78, 0.85, 0),
-    "stone_polished": (0.40, 0.45, 0), "wood": (0.74, 0.70, 0), "metal_iron": (0.46, 0.55, 1), "metal_gold": (0.30, 0.50, 1),
+    "stone_polished": (0.40, 0.45, 0), "wood": (0.74, 0.70, 0), "metal_iron": (0.46, 0.55, 0.5), "metal_gold": (0.30, 0.50, 0.85),
     "gem_glass": (0.12, 0.25, 0), "ice": (0.18, 0.40, 0), "snow": (0.82, 0.45, 0), "cloth": (0.92, 0.30, 0),
     "leather": (0.62, 0.45, 0), "skin": (0.55, 0.20, 0), "hide_scales": (0.55, 0.60, 0), "fur_hair": (0.72, 0.30, 0),
     "flesh_wet": (0.36, 0.50, 0), "bone": (0.66, 0.55, 0), "plant": (0.82, 0.55, 0),
@@ -28,7 +29,7 @@ SHINE = {"matte": 0.04, "satin": 0.0, "glossy": -0.18, "wet": -0.30, "": 0.0}
 RELIEF = {"flat": 0.35, "low": 0.65, "medium": 1.0, "high": 1.25, "": 1.0}
 DEFAULT_SCENERY = (0.80, 0.60, 0)      # not classified yet: a matt, moderately bumpy surface
 DEFAULT_CHARACTER = (0.66, 0.25, 0)    # not classified yet: skin, cloth and hair in one picture
-VERSION = "3"   # 2: whole-texture metal only when the class is sure and the picture holds nothing but metal
+VERSION = "4"   # 2: whole-texture metal only when the class is sure and the picture holds nothing but metal
                 # 3: no gold-by-colour mask on people and creatures (it caught skin, blond hair, fur and yellow cloth: Kimahri's mane
                 #    black, Lulu's skin silver under the real light, 12 Dec 2026)
 
@@ -85,7 +86,10 @@ def recipe(cls, path):
         r = 0.6 * r + 0.4 * sum(MATERIALS[x][0] for x in others) / len(others); s = min(s, 0.35); m = 0
     # Metal for the whole picture is the costliest mistake under path tracing (leather or paint turned into a mirror), so it needs a
     # sure class and no other kind of material in the picture; otherwise the metal's roughness stays and the metal flag goes.
-    if m and (conf == "low" or any(not x.startswith("metal") for x in others)): m = 0
+    # Version 4: scenery whose main material is metal keeps the (partial) metal when other materials are in the picture too. Two
+    # near-identical deck plate textures, one labelled iron and one iron with rock, alternated as black and grey tiles.
+    scenery_mix = layout != "character_atlas" and not path.startswith(("chr/", "event/")) and conf == "high"
+    if m and (conf == "low" or (any(not x.startswith("metal") for x in others) and not scenery_mix)): m = 0
     r = min(1.0, max(0.05, r + SHINE.get(shine, 0.0))); s *= RELIEF.get(relief, 1.0)
     living = layout == "character_atlas" or path.startswith(("chr/pc/", "chr/npc/", "chr/mon/", "chr/sum/", "event/"))
     gold = "gold" in parts.split(",") and not m and not living
@@ -113,7 +117,7 @@ def make(job):
         g = np.asarray(Image.open(os.path.join(root, "maps", hh + "_roughness.png")).convert("L"), np.float32) / 255.0
         r = np.clip(level + (g - g.mean()) * 1.25, 0.03, 1.0)
         mm = None
-        if metal: mm = np.ones_like(r)
+        if metal: mm = np.full_like(r, float(metal))
         elif gold:   # gold-coloured parts of a mixed texture: yellow to orange, saturated, not dark
             src = Image.open(os.path.join(root, "src", hh + ".png")).convert("RGB").resize((r.shape[1], r.shape[0]), Image.LANCZOS)
             hsv = np.asarray(src.convert("HSV"), np.float32) / 255.0

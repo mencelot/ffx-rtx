@@ -53,6 +53,15 @@ static bool UiCameraPlane(const float* M) {
     return fabsf(M[1]) < s && fabsf(M[2]) < s && fabsf(M[4]) < s && fabsf(M[6]) < s &&
            fabsf(M[12]) < s && fabsf(M[13]) < s && fabsf(M[15]) > 1e-3f;
 }
+// Pixel shaders the host draws as effects only with certain blend factors (Scene::FxMoreBlend in the host: keep the two alike).
+static bool UiFxBlendOk(uint64_t ps) {
+    const int k = (ps == 0x2bf8874965d39ec7ULL || ps == 0x7e584a6cb520a0c0ULL) ? 3 : ps == 0x3ebaabd4be0633b4ULL ? 4 : ps == 0xde0115bfc88fc6d3ULL ? 1 : 0;
+    if (!k || !g_st.blend || !g_cfg.fxMore) return false;
+    D3D11_BLEND_DESC bd{}; ((ID3D11BlendState*)g_st.blend)->GetDesc(&bd); const D3D11_RENDER_TARGET_BLEND_DESC& r = bd.RenderTarget[0];
+    if (!r.BlendEnable) return false;
+    if (k == 4) return r.SrcBlend == D3D11_BLEND_SRC_ALPHA && r.DestBlend == D3D11_BLEND_ONE;
+    return r.SrcBlend == D3D11_BLEND_ONE && (r.DestBlend == D3D11_BLEND_ONE || (k == 3 && r.DestBlend == D3D11_BLEND_INV_SRC_ALPHA));
+}
 static int UiDrawClass() {
     auto vit = g_vs.find(g_st.vs); if (vit == g_vs.end()) return 0;
     const ShaderInfo& vs = vit->second;
@@ -70,7 +79,7 @@ static int UiDrawClass() {
         if (bd.RenderTarget[0].BlendEnable && M && fabsf(M[12]) < 1e-6f && fabsf(M[13]) < 1e-6f && fabsf(M[14]) < 1e-6f && fabsf(M[15] - 1) < 1e-6f) return 0;
     }
     if (vs.offScene < 0 && ps != 0xdcd859b2e33c28a2ULL && ps != 0xb08d6ba085560253ULL && ps != 0x5041113418efdc4aULL &&
-        ps != 0xdc8d087b034b49f9ULL && ps != 0xa7f564f9729de741ULL && ps != 0xa377bbac22c47c36ULL) return 1;   // not one of the host's effects
+        ps != 0xdc8d087b034b49f9ULL && ps != 0xa7f564f9729de741ULL && ps != 0xa377bbac22c47c36ULL && !UiFxBlendOk(ps)) return 1;   // not one of the host's effects
     return 2;
 }
 // Called under the lock.

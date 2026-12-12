@@ -90,6 +90,8 @@ static float g_fxBakeAlphaMax = 0.25f;   // --fx-bake-alpha-max a: Remix emits (
 static bool g_fxHueLum = true;   // --no-fx-hue-lum. Remix emits a blended-emissive surface as srgb->linear(vertex rgb) x Y(vertex rgb
                                  // as stored) x alpha (fx probes, runs/NOTES step 27): the bake stores the hue sRGB-encoded and
                                  // divides the brightness by that luminance (red was emitted at 0.21, blue 0.07, grey 0.5 at 0.5)   // --fx-probe-cols a,b,c (hex rgb; single quads)   // --fx-probe L,a: test stacks of baked-effect quads (see BuildFrame)
+static float g_fxPremGain = 0.5f;    // --fx-prem-gain k (see Renderer::FxAlphaFix)
+static bool g_fxMore = true;         // --no-fx-more: the vfx shaders added on 12 Dec 2026 (Scene::FxMoreBlend) stay in the game's 2D layer as before
 static uint32_t g_fxCategory = 0;    // --fx-category bits: Remix instance category flags for effect instances (512 = particle)
 static uint32_t g_fxBakeDebug = 0;   // --fx-bake-debug texId: log the bake's numbers at its brightest samples
 static bool g_fxBakePar = true;      // --fx-bake-serial: bake large effect draws on one core (as before 12 Dec 2026), for comparison
@@ -158,6 +160,10 @@ static int g_fxUnlit = 1;             // --fx-unlit 0|1 (default 1 since 12 Dec 
 static float g_fxLights = 0.0f;       // --fx-lights k: glowing (baked additive) effects near the camera also light the scene: each cluster of
                                       // them becomes a sphere light of their summed emission x k (campfire, pyreflies). Off by default.
 static float g_fxLightRadius = 1.5f, g_fxLightMaxDist = 300.0f, g_fxLightMaxArea = 600.0f, g_fxLightMerge = 8.0f; static int g_fxLightMax = 6; static float g_fxLightCap = 400.0f;   /* --fx-light-cap L: no effect light brighter than this (luminance of its radiance, 0 = no cap): the fire's summed emission varies 3x between shots and washed out the Yuna close-up */
+static float g_beamLights = 0.0f;     // --beam-lights k: the game's searchlight beams (long thin additive cones) also become real spotlights
+                                      // of strength k at their narrow end (Renderer::FxBeam). Off by default.
+static float g_beamCone = 4.0f, g_beamSoft = 0.5f, g_beamRadius = 2.0f, g_beamMinLen = 400.0f, g_beamOffset = 8.0f, g_beamVol = 1.0f; static int g_beamMax = 8;
+static std::vector<std::string> g_confArgs;   // --conf "rtx.option=value" (repeatable): Remix options set after start-up, over rtx.conf
 static float g_fillDome = 0.0f;       // --fill-dome k: a 3D scene without a sky of its own (indoors) gets an even dome light, k x the painted
                                       // light's average level (0.60 0.56 0.50 in "white surface shows" units). Without it such scenes
                                       // have no light at all in the relit / real look. Part of --look real (k = 1).
@@ -192,6 +198,7 @@ static bool g_skyBake = true;        // --no-sky-bake. The sky dome (PS f4ee4b33
 static float g_skyBakeGain = 2.7f;   // --sky-bake-gain k (tune-63, with the cloud layer composited: 2.2 9.9, 2.7 9.3, 3.3 9.5; before the layer 1.75, tune-30/31)
 static float g_skyDomeGain = 1.0f;   // --sky-dome-gain k
 static bool g_skyDome = true;        // --no-sky-dome: the lit-shader sky (kind 2) as a Remix dome light; off = baked onto the dome mesh
+static bool g_skyBlendDome = true;   // --no-sky-blend-dome: an alpha blended sky sized lit draw is not taken as the scene's dome
 static bool g_skyDome1 = true;       // --no-sky-dome1: the uv animation sky (kind 1, PS f4ee4b33; intro) as a dome light too. As an emissive shell it
                                      // blocked the distant fill light: tower, rock and far city were dark shapes (12 Dec 2026, capture-intro-logo)
 static float g_skyDome1Gain = 1.0f;  // --sky-dome1-gain k
@@ -414,12 +421,25 @@ struct Scene {
         const float s = std::max(std::max(fabsf(M[0]), fabsf(M[5])), 1e-9f) * 1e-4f;
         return fabsf(M[1]) < s && fabsf(M[2]) < s && fabsf(M[4]) < s && fabsf(M[6]) < s && fabsf(M[12]) < s && fabsf(M[13]) < s && fabsf(M[15]) > 1e-3f;
     }
+    // More of the vfx family (12 Dec 2026, the salvage ship's deck). What the host does not draw stays in the game's 2D layer, which
+    // is laid over the path-traced picture without depth: the save sphere showed in front of the rail before it, the searchlight
+    // beams and lamp glows over everything. The hook has the same test (UiFxBlendOk in ui.inc): keep the two alike.
+    //   2bf88749 vfxshapeshader: dcd859b2's math; ONE/ONE, or premultiplied ONE/INV_SRC_ALPHA (drawn additive: no darkening)
+    //   3ebaabd4 vfxshapeshader: b08d6ba0's math; SRC_ALPHA/ONE only (SRC_ALPHA/INV_SRC_ALPHA stays in the layer)
+    //   de0115bf, 7e584a6c: untextured, rgb = 2 COLOR.a COLOR.rgb (the VS premultiplies), a = COLOR.a; ONE/ONE (7e584a6c also premultiplied)
+    static bool FxNoTex(uint64_t ps) { return ps == 0xde0115bfc88fc6d3ULL || ps == 0x7e584a6cb520a0c0ULL; }
+    static bool FxMoreBlend(uint64_t ps, uint32_t src, uint32_t dst) {
+        if (ps == 0x2bf8874965d39ec7ULL || ps == 0x7e584a6cb520a0c0ULL) return src == 2 && (dst == 2 || dst == 6);
+        if (ps == 0x3ebaabd4be0633b4ULL) return src == 5 && dst == 2;
+        return ps == 0xde0115bfc88fc6d3ULL && src == 2 && dst == 2;
+    }
     bool IsEffect(const Draw& d) const {
         const Shader* v = VS(d); const Shader* p = PS(d);
         if (!v || !p || v->scene >= 0 || v->world < 0 || !d.r.blendEnable || !d.r.hasDsv || d.r.rtW != bbw || d.r.rtH != bbh) return false;
         if (!(d.r.kind == 0 || d.r.kind == 2) || d.r.topo != 4) return false;
         if (g_uiFromGame && CameraPlane(d)) return false;
         if (p->hash == 0xdcd859b2e33c28a2ULL || p->hash == 0xb08d6ba085560253ULL) return true;
+        if (g_fxMore && FxMoreBlend(p->hash, d.r.srcBlend, d.r.destBlend)) return true;
         // the comets' ribbons at 1000 (VS fa99e5d0: o1 = 2 COLOR, depth test off): vfxetnbledingzwritenclipshader 50411134
         // (same math as dcd859b2, ONE/ONE) and vfxnoiseblurshaderadditive dc8d087b (tex x 2 COLOR, SRC_ALPHA/ONE)
         if (p->hash == 0x5041113418efdc4aULL || p->hash == 0xdc8d087b034b49f9ULL) return true;
@@ -764,6 +784,7 @@ static void GetMeta(const Scene& sc, const Draw& d, DrawMeta& m, bool effect = f
         m.skinned = false; m.tex = d.r.srv[1]; m.mode = 4;   // t1 (t0: depth for soft particles) ...
         const Shader* ps = sc.PS(d);                         // ... but the comet ribbon shaders sample t0
         if (ps && (ps->hash == 0x5041113418efdc4aULL || ps->hash == 0xdc8d087b034b49f9ULL)) m.tex = d.r.srv[0];
+        if (ps && Scene::FxNoTex(ps->hash)) m.tex = 0;   // untextured: white
         if (m.vs->world >= 0 && m.vs->world + 48 <= (int)d.vsCb.size()) memcpy(m.xf, d.vsCb.data() + m.vs->world, 48);
         auto lit = sc.layouts.find(d.r.layoutId);
         if (lit != sc.layouts.end()) for (auto& e : lit->second) if (_stricmp(e.sem, "COLOR") == 0 && e.semIdx == 0) m.vertexColor = true;
@@ -1023,7 +1044,37 @@ struct Renderer {
         const float det = xf[0] * (xf[5] * xf[10] - xf[6] * xf[9]) - xf[1] * (xf[4] * xf[10] - xf[6] * xf[8]) + xf[2] * (xf[4] * xf[9] - xf[5] * xf[8]);
         const float s2 = powf(fabsf(det), 2.0f / 3.0f); for (float& v : w.rgb) v *= s2; w.area *= s2; fxEmits.push_back(w);
     }
-    struct Cached { FxEmit emit; remixapi_MeshHandle mesh = nullptr; bool sky = false, fxBaked = false; std::vector<float> skyPts; remixapi_LightHandle dome = nullptr; };   // skyPts: world positions (fog stop)
+    // Searchlight beams (12 Dec 2026, the salvage ship's deck): the game fakes a light shaft with a long thin additive cone that
+    // lights nothing. With --beam-lights each one also becomes a real spotlight at its narrow end, pointing along it.
+    struct FxBeam { bool on = false; float apex[3] = {}, dir[3] = {}, len = 0, r0 = 0, r1 = 0, rgb[3] = {1, 1, 1}; };
+    std::vector<FxBeam> fxBeams; std::vector<remixapi_LightHandle> beamLightH; int nBeamLog = 0;
+    static FxBeam BeamFrom(const std::vector<remixapi_HardcodedVertex>& v) {   // object space, before the effect bake adds vertices
+        FxBeam b; const size_t n = v.size(); if (n < 12) return b;
+        double c[3] = {0, 0, 0}; for (const auto& x : v) for (int r = 0; r < 3; r++) c[r] += x.position[r];
+        for (double& x : c) x /= (double)n;
+        double C[3][3] = {}; for (const auto& x : v) { const double q[3] = {x.position[0] - c[0], x.position[1] - c[1], x.position[2] - c[2]}; for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) C[i][j] += q[i] * q[j]; }
+        double ax[3] = {C[0][0], C[1][1], C[2][2]}; { int m = ax[0] >= ax[1] && ax[0] >= ax[2] ? 0 : ax[1] >= ax[2] ? 1 : 2; for (int i = 0; i < 3; i++) ax[i] = i == m ? 1.0 : 0.1; }
+        for (int it = 0; it < 24; it++) { double y[3]; for (int i = 0; i < 3; i++) y[i] = C[i][0] * ax[0] + C[i][1] * ax[1] + C[i][2] * ax[2]; const double l = sqrt(y[0] * y[0] + y[1] * y[1] + y[2] * y[2]); if (!(l > 1e-12)) return b; for (int i = 0; i < 3; i++) ax[i] = y[i] / l; }
+        double tmin = 1e30, tmax = -1e30, rmax = 0; std::vector<float> T(n), R(n);
+        for (size_t k = 0; k < n; k++) { const double q[3] = {v[k].position[0] - c[0], v[k].position[1] - c[1], v[k].position[2] - c[2]}; const double t = q[0] * ax[0] + q[1] * ax[1] + q[2] * ax[2];
+            const double p[3] = {q[0] - t * ax[0], q[1] - t * ax[1], q[2] - t * ax[2]}; const double r = sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]); T[k] = (float)t; R[k] = (float)r; tmin = std::min(tmin, t); tmax = std::max(tmax, t); rmax = std::max(rmax, r); }
+        const double L = tmax - tmin; if (L < g_beamMinLen || rmax > 0.05 * L) return b;   // long and thin
+        double lo = 0, hi = 0; int nlo = 0, nhi = 0;
+        for (size_t k = 0; k < n; k++) { if (T[k] < tmin + 0.15 * L) { lo += R[k]; nlo++; } else if (T[k] > tmax - 0.15 * L) { hi += R[k]; nhi++; } }
+        if (!nlo || !nhi) return b; lo /= nlo; hi /= nhi;
+        const double s = lo <= hi ? 1.0 : -1.0, t0 = lo <= hi ? tmin : tmax;   // the narrow end is the lamp
+        for (int i = 0; i < 3; i++) { b.apex[i] = (float)(c[i] + ax[i] * t0); b.dir[i] = (float)(ax[i] * s); }
+        b.len = (float)L; b.r0 = (float)std::min(lo, hi); b.r1 = (float)std::max(lo, hi);
+        double rgb[3] = {0, 0, 0}; for (const auto& x : v) { rgb[0] += (x.color >> 16) & 255; rgb[1] += (x.color >> 8) & 255; rgb[2] += x.color & 255; }
+        const double mx = std::max(rgb[0], std::max(rgb[1], rgb[2])); if (mx > 0) for (int i = 0; i < 3; i++) b.rgb[i] = (float)(rgb[i] / mx);
+        b.on = true; return b;
+    }
+    void AddFxBeam(const FxBeam& e, const float* xf) {   // xf: 3 x 4 rows, local -> world
+        FxBeam w = e; float l = 0;
+        for (int r = 0; r < 3; r++) { w.apex[r] = xf[r * 4] * e.apex[0] + xf[r * 4 + 1] * e.apex[1] + xf[r * 4 + 2] * e.apex[2] + xf[r * 4 + 3]; w.dir[r] = xf[r * 4] * e.dir[0] + xf[r * 4 + 1] * e.dir[1] + xf[r * 4 + 2] * e.dir[2]; l += w.dir[r] * w.dir[r]; }
+        l = sqrtf(l); if (!(l > 1e-6f)) return; for (float& x : w.dir) x /= l; w.len *= l; w.r0 *= l; w.r1 *= l; fxBeams.push_back(w);
+    }
+    struct Cached { FxEmit emit; FxBeam beam; remixapi_MeshHandle mesh = nullptr; bool sky = false, fxBaked = false; std::vector<float> skyPts; remixapi_LightHandle dome = nullptr; };   // skyPts: world positions (fog stop)
     float skyNear = 1e30f;   // this frame: distance from the camera to the nearest sky vertex
     bool fxLastBaked = false;          // MakeFxMesh: the mesh it returned is baked (hue in the vertex colour)
     std::unordered_map<uint64_t, Cached> cache;                          // static draws -> mesh
@@ -1087,7 +1138,7 @@ struct Renderer {
     // directions (skylayer.py, frame 1000: sky |error| 0.139 -> 0.080). Drawn on its own it showed as a hard emissive slab.
     // Sky shaders the bake knows: 1 = phyreuvanimationshader f4ee4b33 (intro dome), 2 = the default lit shader a879989d
     // (Submerged Ruins: dome + two blended haze sheets, vertex colours 0.04..0.22, fogged at FogLimit; NOTES 33).
-    static int SkyKind(uint64_t ps) { return ps == 0xf4ee4b33991208dbULL ? 1 : ps == 0xa879989d5d3dfc5fULL ? 2 : 0; }
+    static int SkyKind(uint64_t ps) { return ps == 0xf4ee4b33991208dbULL ? 1 : (ps == 0xa879989d5d3dfc5fULL || ps == 0x5486d56f2a68e4acULL) ? 2 : 0; }   // 5486d56f: a879989d with the fog amount per vertex (the salvage ship's night sky)
     void SkyShade(int kind, const float* cb, const float tx[4], const float c[4], float out[4]) const {
         const float *c53 = cb + 53 * 4, *c63 = cb + 63 * 4, *c65 = cb + 65 * 4, *c66 = cb + 66 * 4;
         for (int k = 0; k < 3; k++) {
@@ -1105,6 +1156,7 @@ struct Renderer {
         out[3] = std::min(std::max(tx[3] * c63[3] * c[3] * c53[3], 0.0f), 1.0f);
     }
     std::vector<const Draw*> skyLayers; uint64_t skyLayerKey = 0;
+    const Draw* skyBlendDome = nullptr;   // kind 2: this frame's blended dome (see BuildFrame)
     std::vector<const Draw*> skyOpaque1; uint64_t skyDome1Key = 0;   // kind 1: this frame's opaque sky sized draws (upper and lower shell), all in one dome
     std::unordered_map<uint64_t, bool> skyLayerIs;   // kind 2: static key of a blended lit draw -> it is sky sized
     std::unordered_map<uint64_t, bool> skyBase;            // kind 2: static keys of opaque lit draws that turned out to be sky domes
@@ -1221,7 +1273,7 @@ struct Renderer {
         LayerMap lm; const bool layer = g_skyLayerBake && BuildLayerMap(O, lm);
         const uint32_t W = M.w, H = M.h; std::vector<float> A((size_t)W * H);
         for (size_t o = 0; o < (size_t)W * H; o++) {   // premultiplied: sheets over the dome
-            float ma = M.px[o * 4 + 3] > 0 ? 1.0f : 0.0f, la = layer ? lm.px[o * 4 + 3] : 0.0f;   // the dome is opaque where it is
+            float ma = M.px[o * 4 + 3] > (d.r.blendEnable ? 0.5f : 0.0f) ? 1.0f : 0.0f, la = layer ? lm.px[o * 4 + 3] : 0.0f;   // the dome is opaque where it is (a blended dome: where it is more than half there)
             for (int k = 0; k < 3; k++) M.px[o * 4 + k] = (layer ? lm.px[o * 4 + k] * la : 0.0f) + M.px[o * 4 + k] * ma * (1 - la);
             A[o] = la + ma * (1 - la);
         }
@@ -1990,6 +2042,16 @@ struct Renderer {
         return ib && ib->usage == 2;
     }
     // Turn a frame's draws into instances. Previous frame's skinned meshes are retired (destroyed after the next Present).
+    // Vertex alpha of an effect draw as the bakes and the blend expect it (a = tex.a x 2 COLOR.a): the untextured shaders use COLOR.a
+    // itself; a premultiplied "over" layer (ONE / INV_SRC_ALPHA: the save sphere's two shells) is drawn additive, so stacked layers
+    // add up where the game lets the front one cover the rest: --fx-prem-gain scales them down (white, blown out sphere at 1).
+    void FxAlphaFix(const Draw& d, std::vector<remixapi_HardcodedVertex>& verts) {
+        const uint64_t ph = PsHash(d); float k = Scene::FxNoTex(ph) ? 0.5f : 1.0f;
+        if (d.r.srcBlend == 2 && d.r.destBlend == 6 && (ph == 0x2bf8874965d39ec7ULL || ph == 0x7e584a6cb520a0c0ULL)) k *= g_fxPremGain;
+        if (k == 1.0f) return;
+        for (auto& v : verts) v.color = (v.color & 0x00FFFFFFu) | (uint32_t)lroundf((v.color >> 24) * k) << 24;
+        if (g_fxHdr.size() == verts.size() * 4) for (size_t i = 3; i < g_fxHdr.size(); i += 4) g_fxHdr[i] *= k;
+    }
     void DrawFxLights(bool hidden) {   // see g_fxLights. Handles are the hashes: creating a slot's light again updates it.
         size_t used = 0;
         if (g_fxLights > 0 && haveCam && !hidden && !fxEmits.empty()) {
@@ -2018,10 +2080,37 @@ struct Renderer {
             }
         }
         for (size_t i = used; i < fxLightH.size(); i++) if (fxLightH[i]) { rx.DestroyLight(fxLightH[i]); fxLightH[i] = nullptr; }
+        size_t usedB = 0;
+        if (g_beamLights > 0 && haveCam && !hidden && !fxBeams.empty()) {
+            std::vector<FxBeam> keep;   // one light per lamp: the game draws a long faint cone and a short bright core along the same line
+            for (const FxBeam& b : fxBeams) {
+                bool dup = false;
+                for (FxBeam& k : keep) { float dd = 0, dp = 0; for (int r = 0; r < 3; r++) { dd += (k.apex[r] - b.apex[r]) * (k.apex[r] - b.apex[r]); dp += k.dir[r] * b.dir[r]; }
+                    if (dd < 25.0f * 25.0f && dp > 0.97f) { dup = true; if (b.len > k.len) k = b; break; } }
+                if (!dup) keep.push_back(b);
+            }
+            if (beamLightH.size() < (size_t)g_beamMax) beamLightH.resize(g_beamMax, nullptr);
+            for (size_t i = 0; i < keep.size() && usedB < (size_t)g_beamMax; i++) {
+                const FxBeam& b = keep[i]; const float r = g_beamRadius, k = g_beamLights * g_lightScale / (3.14159265f * r * r);
+                remixapi_LightInfoSphereEXT sl{}; sl.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_SPHERE_EXT;
+                sl.position = {b.apex[0] + b.dir[0] * g_beamOffset, b.apex[1] + b.dir[1] * g_beamOffset, b.apex[2] + b.dir[2] * g_beamOffset}; sl.radius = r;
+                sl.shaping_hasvalue = 1; sl.shaping_value.direction = {b.dir[0], b.dir[1], b.dir[2]};
+                sl.shaping_value.coneAngleDegrees = std::max(g_beamCone, atanf(b.r1 / std::max(1.0f, b.len)) * 57.29578f); sl.shaping_value.coneSoftness = g_beamSoft; sl.shaping_value.focusExponent = 0;
+                sl.volumetricRadianceScale = g_beamVol;
+                remixapi_LightInfo li{}; li.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO; li.hash = 0xBEA3000000ULL + usedB; li.pNext = &sl;
+                li.radiance = {b.rgb[0] * k, b.rgb[1] * k, b.rgb[2] * k};
+                remixapi_LightHandle h = nullptr;
+                if (rx.CreateLight(&li, &h) != REMIXAPI_ERROR_CODE_SUCCESS || !h) continue;
+                rx.DrawLightInstance(h); beamLightH[usedB++] = h;
+                if (nBeamLog < 12) { nBeamLog++; Log("beam light %zu of %zu (%zu cones): at %.0f %.0f %.0f towards %.2f %.2f %.2f, cone %.1f deg, beam %.0f long, radius %.0f -> %.0f, radiance %.1f %.1f %.1f", usedB, keep.size(), fxBeams.size(),
+                    sl.position.x, sl.position.y, sl.position.z, b.dir[0], b.dir[1], b.dir[2], sl.shaping_value.coneAngleDegrees, b.len, b.r0, b.r1, li.radiance.x, li.radiance.y, li.radiance.z); }
+            }
+        }
+        for (size_t i = usedB; i < beamLightH.size(); i++) if (beamLightH[i]) { rx.DestroyLight(beamLightH[i]); beamLightH[i] = nullptr; }
     }
     void BuildFrame(const std::vector<Draw>& draws) {
         for (auto h : transient) retired.push_back(h);
-        transient.clear(); insts.clear(); haveCam = false; uiOnly = false; placeholder = false; haveChr = false; skyNear = 1e30f; domeNow = nullptr; g_sunShOn = false; fxEmits.clear();
+        transient.clear(); insts.clear(); haveCam = false; uiOnly = false; placeholder = false; haveChr = false; skyNear = 1e30f; domeNow = nullptr; g_sunShOn = false; fxEmits.clear(); fxBeams.clear();
         for (const Draw& d : draws)
             if (IsChrLit(PsHash(d)) && d.psCb.size() >= 421 * 16) {
                 const float* cb = reinterpret_cast<const float*>(d.psCb.data());
@@ -2068,6 +2157,29 @@ struct Renderer {
                 if (!e->second) continue;
                 skyOpaque1.push_back(&d); skyDome1Key = Fnv(&sk, 8, skyDome1Key) | 1;
             }
+        // Kind 2: a scene whose only sky sized lit draw is alpha blended (the salvage ship's deck: a dome that fades out at the horizon and the
+        // top). It was left out as a haze layer and the scene had no sky: the fill dome's even pale light showed as the sky and lit the night.
+        skyBlendDome = nullptr;
+        if (g_skyBake && g_skyDome && g_skyBlendDome) {
+            bool opaqueSky = false; const Draw* cand = nullptr;
+            for (int pass = 0; pass < 2 && !opaqueSky; pass++) {   // blended ones first: without one there is nothing to decide
+                for (const Draw& d : draws) {
+                    if (SkyKind(PsHash(d)) != 2 || (pass == 0) != (d.r.blendEnable != 0) || !sc.IsMain3D(d) || d.psCb.size() < 67 * 16) continue;
+                    DrawMeta lm; GetMeta(sc, d, lm); if (lm.skinned || UsesDynamic(sc, d)) continue;
+                    uint64_t sk = StaticKey(sc, d, lm);
+                    auto e = skyLayerIs.find(sk);
+                    if (e == skyLayerIs.end()) {
+                        std::vector<remixapi_HardcodedVertex> lv; std::vector<uint32_t> li; std::vector<float> keep = g_fxHdr;
+                        const char* err = BuildVerts(sc, d, lm, lv, li); g_fxHdr.swap(keep);
+                        e = skyLayerIs.emplace(sk, !err && WorldExtent(lv, lm.xf) > kSkyExtent).first;
+                    }
+                    if (!e->second) continue;
+                    if (pass == 0) { if (!cand) cand = &d; } else { opaqueSky = true; break; }
+                }
+                if (pass == 0 && !cand) break;
+            }
+            if (!opaqueSky) skyBlendDome = cand;
+        }
         if (skyOpaque1.empty() || !hadDomeSh) { g_domeShOn = false; g_domeShKey = 0; }   // kept from the frame before while the same kind of sky is drawn
         std::vector<const Draw*> ui;
         std::vector<remixapi_HardcodedVertex> verts; std::vector<uint32_t> idx;
@@ -2080,7 +2192,9 @@ struct Renderer {
                 fx = true;
                 {   // baked: vfxadditive ONE/ONE, and the vfxdefault glitter sheets (ONE/INV_SRC_ALPHA, same 2 COLOR math, VS
                     uint64_t ph = PsHash(d);   // fe917e83: their tint is what makes the 1820 shimmer gold; drawn additive)
-                    bool add = ((ph == 0xdcd859b2e33c28a2ULL || ph == 0x5041113418efdc4aULL) && d.r.srcBlend == 2 && d.r.destBlend == 2) ||
+                    bool add = ((ph == 0xdcd859b2e33c28a2ULL || ph == 0x5041113418efdc4aULL || ph == 0x2bf8874965d39ec7ULL) && d.r.srcBlend == 2 && d.r.destBlend == 2) ||
+                               (ph == 0x2bf8874965d39ec7ULL && d.r.srcBlend == 2 && d.r.destBlend == 6) ||   // premultiplied (the save sphere's body): baked and drawn additive, the texture gives its colour
+                               (ph == 0x3ebaabd4be0633b4ULL && d.r.srcBlend == 5 && d.r.destBlend == 2) ||
                                (ph == 0xdc8d087b034b49f9ULL && d.r.srcBlend == 5 && d.r.destBlend == 2);   // tex 2c a: the bake's layer without the clamp
                     bool sheet = ph == 0xa7f564f9729de741ULL && d.r.srcBlend == 2 && d.r.destBlend == 6;
                     uint32_t nt = d.r.count / 3; fxAlphaBlendNext = ph == 0xa377bbac22c47c36ULL;
@@ -2101,11 +2215,12 @@ struct Renderer {
                 if (skyLayerKey && !fx && !d.r.blendEnable && PsHash(d) == 0xf4ee4b33991208dbULL) key = Fnv(&skyLayerKey, 8, key);   // dome bakes carry the layer
                 if (skyDome1Key && !fx && !d.r.blendEnable && PsHash(d) == 0xf4ee4b33991208dbULL) key = Fnv(&skyDome1Key, 8, key);
                 if (g_domeShOn && g_vcDome > 0 && !fx && PsHash(d) != 0xf4ee4b33991208dbULL) { uint64_t q = g_domeShKey + (uint64_t)lroundf(g_vcDome * 4096); key = Fnv(&q, 8, key); }   // the residual holds the dome's light
-                const uint64_t baseKey = key; const bool sky2 = !fx && !d.r.blendEnable && SkyKind(PsHash(d)) == 2;
+                const uint64_t baseKey = key; const bool sky2 = !fx && (!d.r.blendEnable || &d == skyBlendDome) && SkyKind(PsHash(d)) == 2;
                 if (sky2 && skyBase.count(baseKey)) key = SkyKey2(baseKey);
                 auto it = cache.find(key);
                 if (it == cache.end()) {
                     if (const char* err = BuildVerts(sc, d, m, verts, idx)) { skipReasons[err]++; lastSkip++; continue; }
+                    if (fx) FxAlphaFix(d, verts);
                     BakeScale(verts, scl);
                     Cached c; c.sky = !fx && !(m.mode & 0x800000) && WorldExtent(verts, m.xf) > kSkyExtent;
                     if (c.sky && sky2 && g_skyBake && !skyBase.count(baseKey)) { skyBase[baseKey] = true; key = SkyKey2(baseKey); }
@@ -2114,6 +2229,7 @@ struct Renderer {
                     remixapi_MaterialHandle skyMat = (c.sky && !c.dome) ? BakeSky(d, verts, idx, m.tex, m.xf) : nullptr;
                     if (c.sky && !c.dome) { c.skyPts.reserve(verts.size() * 3); for (const auto& v : verts) for (int r = 0; r < 3; r++) c.skyPts.push_back(m.xf[r * 4] * v.position[0] + m.xf[r * 4 + 1] * v.position[1] + m.xf[r * 4 + 2] * v.position[2] + m.xf[r * 4 + 3]); }
                     if (fx) FxBackground(verts, m.xf);
+                    if (fx && d.r.destBlend == 2) c.beam = BeamFrom(verts);   // always: --beam-lights can be turned on while running (live.conf)
                     if (rewind && !c.sky) Rewind(idx);
                     c.mesh = c.dome ? nullptr : fx ? MakeFxMesh(key, verts, idx, m.tex) : MakeMesh(key, verts, idx, skyMat ? skyMat : MaterialFor(m.tex, m.mode | (c.sky ? 2 : 0), m.alphaRef));
                     c.fxBaked = fx && fxLastBaked; if (c.fxBaked) c.emit = fxEmitLast;
@@ -2135,11 +2251,13 @@ struct Renderer {
                     skyNear = sqrtf(best); }
                 in.mesh = it->second.mesh; memcpy(in.xf.matrix, m.xf, 48); in.fxBaked = it->second.fxBaked;
                 if (g_fxLights > 0 && it->second.emit.on) AddFxEmit(it->second.emit, m.xf);
+                if (g_beamLights > 0 && it->second.beam.on) AddFxBeam(it->second.beam, m.xf);
                 in.category = (it->second.sky && g_skyCamera) ? REMIXAPI_INSTANCE_CATEGORY_BIT_SKY : 0;
                 in.oneSided = oneSided && !it->second.sky; in.skyOpen = g_skyOpen && it->second.sky;
                 lastSky += it->second.sky; lastStatic++;
             } else {
                 if (const char* err = BuildVerts(sc, d, m, verts, idx)) { skipReasons[err]++; lastSkip++; continue; }
+                if (fx) FxAlphaFix(d, verts);
                 if (!m.skinned) BakeScale(verts, scl);
                 int mode = m.mode;
                 if (!m.skinned && !fx && !(m.mode & 0x800000) && WorldExtent(verts, m.xf) > kSkyExtent) { mode |= 2; lastSky++; }
@@ -2153,6 +2271,7 @@ struct Renderer {
                     if (worst > 30) { stretchLogs++; Log("stretched skinned draw seq %u vs %u (cloth %d, bones %d): longest edge %.0f", d.r.seq, d.r.vsId, m.vs->cloth, m.vs->bonesSize / 64, worst); }
                 }
                 if (fx) FxBackground(verts, m.xf);
+                if (fx && g_beamLights > 0 && d.r.destBlend == 2) { FxBeam bm = BeamFrom(verts); if (bm.on) AddFxBeam(bm, m.xf); }
                 in.oneSided = oneSided && !(mode & 2);
                 if (in.oneSided && rewind) Rewind(idx);
                 remixapi_MeshHandle mh = fx ? MakeFxMesh(transientHash++, verts, idx, m.tex) : MakeMesh(transientHash++, verts, idx, MaterialFor(m.tex, mode | (m.skinned ? 0x100000 : 0), m.alphaRef));
@@ -2376,7 +2495,7 @@ struct Renderer {
         if (keeperMat) rx.DestroyMaterial(keeperMat);
         keeper = nullptr; keeperMat = nullptr; keeperFailed = false;
         transient.clear(); retired.clear(); cache.clear(); mats.clear(); ddsOf.clear(); insts.clear(); haveCam = false;
-        for (auto& h : fxLightH) if (h) { rx.DestroyLight(h); h = nullptr; } if (fillDome) { rx.DestroyLight(fillDome); fillDome = nullptr; } fillDomeTried = false; for (auto h : skyDomes) rx.DestroyLight(h); skyDomes.clear(); skyDomeOf.clear(); domeNow = nullptr; skyBase.clear(); skyLayerIs.clear();
+        for (auto& h : fxLightH) if (h) { rx.DestroyLight(h); h = nullptr; } for (auto& h : beamLightH) if (h) { rx.DestroyLight(h); h = nullptr; } if (fillDome) { rx.DestroyLight(fillDome); fillDome = nullptr; } fillDomeTried = false; for (auto h : skyDomes) rx.DestroyLight(h); skyDomes.clear(); skyDomeOf.clear(); domeNow = nullptr; skyBase.clear(); skyLayerIs.clear();
     }
 };
 
@@ -2663,6 +2782,38 @@ struct UiLayer {
     void Release() { if (tex) { tex->Release(); tex = nullptr; } if (blackTex) { blackTex->Release(); blackTex = nullptr; } }
 };
 
+// live.conf (beside rtx.conf, optional): settings that can change while the game runs. The file is read again whenever it is
+// saved, so a number can be tried without closing the game (code changes still need a restart: the host is one program).
+//   rtx.<option> = <value>    a Remix option, as in rtx.conf
+//   host.<name> = <number>    one of the host's own numbers from the table below (the ones read again every frame)
+struct LiveConf {
+    remixapi_Interface& rx; std::wstring path; double lastCheck = -10; FILETIME stamp{}; bool have = false;
+    LiveConf(remixapi_Interface& r, std::wstring p) : rx(r), path(std::move(p)) {}
+    static std::string Trim(const std::string& s) { size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n"); return a == std::string::npos ? std::string() : s.substr(a, b - a + 1); }
+    void Set(const std::string& k, const std::string& v, int& n) {
+        static const struct { const char* name; float* v; } tab[] = {
+            {"beam-lights", &g_beamLights}, {"beam-cone", &g_beamCone}, {"beam-soft", &g_beamSoft}, {"beam-radius", &g_beamRadius}, {"beam-vol", &g_beamVol},
+            {"fx-lights", &g_fxLights}, {"fx-light-cap", &g_fxLightCap}, {"fx-light-radius", &g_fxLightRadius} };   // fx-lights from 0: only for effects made afterwards
+        if (k.rfind("rtx.", 0) == 0) { if (rx.SetConfigVariable) { rx.SetConfigVariable(k.c_str(), v.c_str()); n++; } }
+        else if (k.rfind("host.", 0) == 0) { for (auto& e : tab) if (k.substr(5) == e.name) { *e.v = (float)atof(v.c_str()); n++; } }
+    }
+    void Poll(double now) {
+        if (now - lastCheck < 0.5) return;
+        lastCheck = now;
+        WIN32_FILE_ATTRIBUTE_DATA a{};
+        if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &a)) return;
+        if (have && CompareFileTime(&a.ftLastWriteTime, &stamp) == 0) return;
+        stamp = a.ftLastWriteTime; have = true;
+        FILE* f = _wfopen(path.c_str(), L"rb"); if (!f) return;
+        char line[512]; int n = 0;
+        while (fgets(line, sizeof(line), f)) {
+            std::string s(line); size_t h = s.find('#'); if (h != std::string::npos) s.erase(h);
+            size_t eq = s.find('='); if (eq == std::string::npos) continue;
+            std::string k = Trim(s.substr(0, eq)), v = Trim(s.substr(eq + 1)); if (!k.empty() && !v.empty()) Set(k, v, n);
+        }
+        fclose(f); Log("live.conf: %d settings applied", n);
+    }
+};
 enum : uint32_t { REC_INT_CONNECTED = 0x10000, REC_INT_DISCONNECTED = 0x10001 };
 struct Rec { uint32_t type; std::vector<uint8_t> data; };
 struct PipeReader {
@@ -2810,6 +2961,15 @@ int main(int argc, char** argv) {
         if (a == "--fill-dome" && i + 1 < argc) { g_fillDome = (float)atof(argv[++i]); continue; }
         if (a == "--fill-dome-test") { g_fillDomeTest = true; continue; }
         if (a == "--fx-lights" && i + 1 < argc) { g_fxLights = (float)atof(argv[++i]); continue; }
+        if (a == "--beam-lights" && i + 1 < argc) { g_beamLights = (float)atof(argv[++i]); continue; }
+        if (a == "--beam-cone" && i + 1 < argc) { g_beamCone = (float)atof(argv[++i]); continue; }
+        if (a == "--beam-soft" && i + 1 < argc) { g_beamSoft = (float)atof(argv[++i]); continue; }
+        if (a == "--beam-radius" && i + 1 < argc) { g_beamRadius = (float)atof(argv[++i]); continue; }
+        if (a == "--beam-vol" && i + 1 < argc) { g_beamVol = (float)atof(argv[++i]); continue; }
+        if (a == "--conf" && i + 1 < argc) { g_confArgs.push_back(argv[++i]); continue; }
+        if (a == "--no-fx-more") { g_fxMore = false; continue; }
+        if (a == "--fx-prem-gain" && i + 1 < argc) { g_fxPremGain = (float)atof(argv[++i]); continue; }
+        if (a == "--no-sky-blend-dome") { g_skyBlendDome = false; continue; }
         if (a == "--fx-light-radius" && i + 1 < argc) { g_fxLightRadius = (float)atof(argv[++i]); continue; }
         if (a == "--fx-light-dist" && i + 1 < argc) { g_fxLightMaxDist = (float)atof(argv[++i]); continue; }
         if (a == "--fx-light-area" && i + 1 < argc) { g_fxLightMaxArea = (float)atof(argv[++i]); continue; }
@@ -3010,6 +3170,9 @@ int main(int argc, char** argv) {
         if (g_specular == 1) rx.SetConfigVariable("rtx.compositePrimaryDirectSpecular", "True");
         rx.SetConfigVariable("rtx.compositePrimaryIndirectSpecular", "True"); rx.SetConfigVariable("rtx.compositeSecondaryCombinedSpecular", "True");
     }
+    LiveConf liveConf(rx, runDir + L"\\live.conf");
+    { int nc = 0; for (const std::string& kv : g_confArgs) { size_t eq = kv.find('='); if (eq != std::string::npos) liveConf.Set(LiveConf::Trim(kv.substr(0, eq)), LiveConf::Trim(kv.substr(eq + 1)), nc); } if (!g_confArgs.empty()) Log("--conf: %d of %zu settings applied", nc, g_confArgs.size()); }
+    liveConf.Poll(Now());
     Lights lights(rx, g_lightsFile.size() > 1 && g_lightsFile[1] == L':' ? g_lightsFile : runDir + L"\\" + g_lightsFile);
     lights.Poll(Now());   // before the first BuildFrame: the residual uses the sphere lights
     Fade fade(rx, runDir + L"\\rtx.conf");
@@ -3044,7 +3207,7 @@ int main(int argc, char** argv) {
                 else if (!tBlack && (wasBlack || frame % g_testChurn == 0)) rd.BuildFrame(capDraws);
                 wasBlack = tBlack;
             }
-            lights.Poll(Now()); lights.UpdateChr(rd.haveChr ? rd.chrSet : nullptr); lights.UpdateSun(); if (!rd.uiOnly && !tBlack) lights.Draw();
+            liveConf.Poll(Now()); lights.Poll(Now()); lights.UpdateChr(rd.haveChr ? rd.chrSet : nullptr); lights.UpdateSun(); if (!rd.uiOnly && !tBlack) lights.Draw();
             if (!tNoCam) errs += rd.Submit(tBlack);
             if (!tNoCam && !tBlack && rd.haveCam && !rd.placeholder && !rd.uiOnly) uiLayer.FogDraw(rx, rd.cam, rd.fog, rd.skyNear);
             if (!tNoCam) uiLayer.Draw(hwnd);
@@ -3110,7 +3273,7 @@ int main(int argc, char** argv) {
                 haveReady = false; framesShown++;
             }
             bool black = fade.Black();   // fully faded out: exposure alone leaves a faint image
-            lights.Poll(Now()); lights.UpdateChr(rd.haveChr ? rd.chrSet : nullptr); lights.UpdateSun(); if (g_lightsAlways || (!black && !rd.uiOnly)) lights.Draw();   // scene lights only with a 3D pass
+            liveConf.Poll(Now()); lights.Poll(Now()); lights.UpdateChr(rd.haveChr ? rd.chrSet : nullptr); lights.UpdateSun(); if (g_lightsAlways || (!black && !rd.uiOnly)) lights.Draw();   // scene lights only with a 3D pass
             errs += rd.Submit(black);
             if (!black && rd.haveCam && !rd.placeholder && !rd.uiOnly) uiLayer.FogDraw(rx, rd.cam, rd.fog, rd.skyNear);
             if (black && g_blackUnder && rd.haveCam) uiLayer.Black(hwnd);
