@@ -154,6 +154,14 @@ static bool g_domeShOn = false; static float g_domeSh[9][3]; static uint64_t g_d
 // --sun-angle deg: its width (soft shadows); --sun-min-elev deg: lowest height above the horizon.
 // --look real: relit + this sun + lights-real.ini + the PBR maps of ..\pbr\dds-all + specular on (the game's own look has none).
 static float g_sunAuto = 0.0f, g_sunAngle = 2.0f, g_sunMinElev = 8.0f, g_sunClear = 0.12f, g_sunSide = 0.25f; static bool g_sunShOn = false; static float g_sunSh[9][3]; static uint64_t g_sunShKey = 0;
+// A daytime sky without a bright side (Besaid: blue above a ring of clouds; an underwater backdrop) still gets a sun (the user, 12 Dec 2026:
+// "everything must have a real sun unless its night time"). Its direction comes from the light the artists painted into the scenery: a
+// least squares fit of the static scenery's vertex colour brightness against the surface normal, taken once per scene (Renderer::SunFit).
+// --sun-fit k: its strength in the units of --sun-auto (0 = off). By picture 0.1 about doubles a beach lit by its sky alone; 0.5 and up wash out
+// under the fixed exposure (replays 12 Dec 2026: mean 73 without, 145 at 0.1, 157 at 0.25, 174 at 1). --sun-night x: no such sun when the sky's mean
+// level (linear, upper half) is below x.
+static float g_sunFit = 0.1f, g_sunNight = 0.04f, g_sunFitMinElev = 30.0f, g_sunFitMaxElev = 80.0f; static bool g_sunFitOn = false;
+static float g_sunFitDir[3] = {0.35f, 0.80f, 0.49f}; static uint64_t g_sunFitKey = 0; static float g_sunLevel = 0; static int g_sunKind = 0;
 static int g_fxUnlit = 1;             // --fx-unlit 0|1 (default 1 since 12 Dec 2026): additive effect sprites take no light (metallic 1: no diffuse
                                       // albedo; emission unchanged). Remix lights blended sprites from its volumetric light, so a real sun behind a
                                       // sprite lit its whole quad: square flares and pyreflies (NOTES 57)
@@ -175,7 +183,8 @@ static float g_fillDome = 0.0f;       // --fill-dome k: a 3D scene without a sky
                                       // have no light at all in the relit / real look. Part of --look real (k = 1).
 static bool g_fillDomeTest = false;   // --fill-dome-test: use it in place of the scene's own sky dome (to test it on an outdoor capture)
 static float g_sunSat = 1.0f;         // --sun-sat s: the sky sun's colour saturation (1 = the sky's own colour on that side, 0 = grey of the same brightness)
-static float g_sunVol = 1.0f;         // --sun-vol k: the sky sun's share in Remix's volumetric light (which also lights blended sprites)
+static float g_sunVol = 0.0f;         // --sun-vol k: the sun's share in Remix's volumetric light (which also lights blended sprites). 0 since 12 Dec 2026:
+                                      // with the haze on (live.conf, for the deck's searchlights) a daytime sun laid a milky veil over the whole picture
 static int g_specular = 0;           // --specular 1: Remix's specular reflections on (rtx.conf turns them off for the game's flat look, NOTES 24)
 static void DomeIrr(const float n[3], float e[3]) {
     const float x = n[0], y = n[1], z = n[2];
@@ -1104,7 +1113,48 @@ struct Renderer {
         if (dropped && nBeamDropLog < 4) { nBeamDropLog++; Log("beam lights: %zu of the game's beam shapes left out (cones and cores along the lamps' lines)", dropped); }
     }
     int nBeamDropLog = 0, nSkyEntryLog = 0, nSkyStateLog = 0, skyStatePrev = -1;
-    struct Cached { FxEmit emit; FxBeam beam; remixapi_MeshHandle mesh = nullptr; bool sky = false, fxBaked = false; std::vector<float> skyPts; remixapi_LightHandle dome = nullptr; };   // skyPts: world positions (fog stop)
+    // Sums for brightness = a + b . normal over a mesh's vertices (painted light, see g_sunFit).
+    struct LightFit { double n = 0, sN[3] = {0, 0, 0}, sY = 0, sNN[6] = {0, 0, 0, 0, 0, 0}, sNY[3] = {0, 0, 0};
+        void Add(const LightFit& o) { n += o.n; sY += o.sY; for (int i = 0; i < 3; i++) { sN[i] += o.sN[i]; sNY[i] += o.sNY[i]; } for (int i = 0; i < 6; i++) sNN[i] += o.sNN[i]; } };
+    static LightFit FitOf(const std::vector<remixapi_HardcodedVertex>& verts, const float* xf, const std::vector<float>& col) {
+        LightFit f;
+        for (size_t i = 0; i < verts.size(); i++) {
+            const float* N = verts[i].normal; double w[3];
+            for (int r = 0; r < 3; r++) w[r] = xf[r * 4] * N[0] + xf[r * 4 + 1] * N[1] + xf[r * 4 + 2] * N[2];
+            const double l = sqrt(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]); if (!(l > 1e-6)) continue;
+            for (double& x : w) x /= l;
+            const double y = 0.2126 * col[i * 4] + 0.7152 * col[i * 4 + 1] + 0.0722 * col[i * 4 + 2];
+            f.n += 1; f.sY += y; for (int r = 0; r < 3; r++) { f.sN[r] += w[r]; f.sNY[r] += w[r] * y; }
+            f.sNN[0] += w[0] * w[0]; f.sNN[1] += w[0] * w[1]; f.sNN[2] += w[0] * w[2]; f.sNN[3] += w[1] * w[1]; f.sNN[4] += w[1] * w[2]; f.sNN[5] += w[2] * w[2];
+        }
+        return f;
+    }
+    std::set<uint64_t> fitKeys; LightFit fitSum; int sceneFrames = 0; bool fitFrozen = false; int nFitLog = 0;
+    void SunFit() {   // once per scene, when enough of it has been seen
+        if (!fitFrozen && sceneFrames == 20 && fitSum.n < 1500 && nFitLog < 40) { nFitLog++; Log("lights: painted light: only %.0f vertices of %zu meshes after 20 frames of this scene, the fit waits for 1500", fitSum.n, fitKeys.size()); sceneFrames++; }
+        if (fitFrozen || (sc.live && sceneFrames < 20) || fitSum.n < 1500) return;   // a replayed capture is built once
+        fitFrozen = true;
+        const double n = fitSum.n, mN[3] = {fitSum.sN[0] / n, fitSum.sN[1] / n, fitSum.sN[2] / n}, mY = fitSum.sY / n;
+        double C[3][3] = {{fitSum.sNN[0] / n, fitSum.sNN[1] / n, fitSum.sNN[2] / n}, {fitSum.sNN[1] / n, fitSum.sNN[3] / n, fitSum.sNN[4] / n}, {fitSum.sNN[2] / n, fitSum.sNN[4] / n, fitSum.sNN[5] / n}}, g[3];
+        for (int i = 0; i < 3; i++) { g[i] = fitSum.sNY[i] / n - mN[i] * mY; for (int j = 0; j < 3; j++) C[i][j] -= mN[i] * mN[j]; C[i][i] += 1e-3; }
+        const double det = C[0][0] * (C[1][1] * C[2][2] - C[1][2] * C[2][1]) - C[0][1] * (C[1][0] * C[2][2] - C[1][2] * C[2][0]) + C[0][2] * (C[1][0] * C[2][1] - C[1][1] * C[2][0]);
+        double b[3] = {0, 0, 0};
+        if (fabs(det) > 1e-12) for (int i = 0; i < 3; i++) {
+            double M[3][3]; memcpy(M, C, sizeof(M)); for (int r = 0; r < 3; r++) M[r][i] = g[r];
+            b[i] = (M[0][0] * (M[1][1] * M[2][2] - M[1][2] * M[2][1]) - M[0][1] * (M[1][0] * M[2][2] - M[1][2] * M[2][0]) + M[0][2] * (M[1][0] * M[2][1] - M[1][1] * M[2][0])) / det;
+        }
+        const double bl = sqrt(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]), side = sqrt(b[0] * b[0] + b[2] * b[2]);
+        float d[3] = {0.35f, 0.80f, 0.49f}; const bool clear = bl > 0.01 && side > 0.15 * bl;   // else: no side stands out, the default direction
+        if (clear) {
+            const float lo = sinf(g_sunFitMinElev / 57.29578f), hi = sinf(g_sunFitMaxElev / 57.29578f);
+            const float y = std::min(hi, std::max(lo, (float)(b[1] / bl))), k = sqrtf(1 - y * y) / (float)side;
+            d[0] = (float)b[0] * k; d[1] = y; d[2] = (float)b[2] * k;
+        }
+        memcpy(g_sunFitDir, d, sizeof(d)); g_sunFitOn = true; g_sunFitKey++;
+        if (nFitLog++ < 40) Log("lights: painted light of this scene (%.0f vertices of %zu meshes, mean brightness %.3f): brighter towards (%.3f %.3f %.3f) by %.3f -> sun direction (%.2f %.2f %.2f), %.0f deg up%s",
+            n, fitKeys.size(), mY, bl > 0 ? b[0] / bl : 0.0, bl > 0 ? b[1] / bl : 0.0, bl > 0 ? b[2] / bl : 0.0, bl, d[0], d[1], d[2], asinf(d[1]) * 57.29578f, clear ? "" : " (no clear side: the default)");
+    }
+    struct Cached { FxEmit emit; FxBeam beam; remixapi_MeshHandle mesh = nullptr; bool sky = false, fxBaked = false; std::vector<float> skyPts; remixapi_LightHandle dome = nullptr; LightFit fit; };   // skyPts: world positions (fog stop)
     float skyNear = 1e30f;   // this frame: distance from the camera to the nearest sky vertex
     bool fxLastBaked = false;          // MakeFxMesh: the mesh it returned is baked (hue in the vertex colour)
     std::unordered_map<uint64_t, Cached> cache;                          // static draws -> mesh
@@ -1176,7 +1226,10 @@ struct Renderer {
         float lo[3], hi[3]; const float ext = WorldExtent(v, xf, lo, hi);
         return ext > kSkyExtent || (ext > 2500.0f && hi[1] - lo[1] > 1000.0f);
     }
-    static int SkyKind(uint64_t ps) { return Sky1Ps(ps) ? 1 : (ps == 0xa879989d5d3dfc5fULL || ps == 0x5486d56f2a68e4acULL) ? 2 : 0; }   // 5486d56f: a879989d with the fog amount per vertex (the salvage ship's night sky)
+    // 245ba233: a879989d with MaterialEmissiveness (x (1 + cb65)); the underwater battle backdrop off Besaid, a closed shell 2727 wide.
+    static bool Sky2Emis(uint64_t ps) { return ps == 0x245ba23339ed1f58ULL; }
+    static bool SkyVar(uint64_t ps) { return Sky1Fog(ps) || Sky2Emis(ps); }   // the variant flag SkyShade takes
+    static int SkyKind(uint64_t ps) { return Sky1Ps(ps) ? 1 : (ps == 0xa879989d5d3dfc5fULL || ps == 0x5486d56f2a68e4acULL || Sky2Emis(ps)) ? 2 : 0; }   // 5486d56f: a879989d with the fog amount per vertex (the salvage ship's night sky)
     void SkyShade(int kind, const float* cb, const float tx[4], const float c[4], float out[4], bool fog1 = false) const {
         const float *c53 = cb + 53 * 4, *c63 = cb + 63 * 4, *c65 = cb + 65 * 4, *c66 = cb + 66 * 4;
         for (int k = 0; k < 3; k++) {
@@ -1187,7 +1240,7 @@ struct Renderer {
                 float yv = std::min(0.3f * xv + powf(xv, 0.588235f), 1.0f);
                 out[k] = 0.5f - 0.5f * cosf(3.14159f * yv);
             } else {
-                float x = tx[k] * c63[k] * c[k];
+                float x = tx[k] * c63[k] * c[k]; if (fog1) x *= c65[k] + 1.0f;
                 if (fog.have) x += c66[k] * (fog.color[k] - x) * fog.limit;   // the sky is beyond the distance where the fog reaches its limit
                 x *= c53[k];
                 out[k] = std::min(1.0f, std::max(0.0f, std::min(x, 0.4f) * 2.1f + std::min(std::max(x, 0.4f), 0.58f) * 1.08f - 0.47f));
@@ -1207,6 +1260,7 @@ struct Renderer {
         auto hq = domeHashOf.find(h); if (hq == domeHashOf.end()) return;
         auto s2 = sunShOf.find(hq->second);
         if (s2 != sunShOf.end()) { memcpy(g_sunSh, s2->second.data(), sizeof(g_sunSh)); g_sunShOn = true; g_sunShKey = hq->second; }
+        { auto lq = domeLevelOf.find(hq->second); g_sunLevel = lq != domeLevelOf.end() ? lq->second.first : 0.0f; g_sunKind = lq != domeLevelOf.end() ? lq->second.second : (kind1 ? 1 : 2); }
         auto sq = domeShOf.find(hq->second);
         if (kind1 && sq != domeShOf.end()) { memcpy(g_domeSh, sq->second.data(), sizeof(g_domeSh)); g_domeShOn = true; g_domeShKey = hq->second | 1; }
     }
@@ -1272,7 +1326,7 @@ struct Renderer {
                 float c[4], tx[4]; for (int k = 0; k < 4; k++) c[k] = b0 * lc[I[0] * 4 + k] + b1 * lc[I[1] * 4 + k] + b2 * lc[I[2] * 4 + k];
                 SampleTex(dt, u, v, tx);
                 float* o = &L.px[((size_t)y * L.w + ((x % (int)L.w) + L.w) % L.w) * 4];
-                SkyShade(kind, cb, tx, c, o, Sky1Fog(PsHash(d)));
+                SkyShade(kind, cb, tx, c, o, SkyVar(PsHash(d)));
             }
         }
         return true;
@@ -1309,6 +1363,7 @@ struct Renderer {
     remixapi_LightHandle domeNow = nullptr; std::vector<remixapi_LightHandle> skyDomes; std::map<uint64_t, remixapi_LightHandle> skyDomeOf;
     std::map<uint64_t, std::array<float, 27>> domeShOf; std::map<remixapi_LightHandle, uint64_t> domeHashOf;
     std::map<uint64_t, std::array<float, 27>> sunShOf;   // every dome bake's harmonics (both sky kinds), for --sun-auto
+    std::map<uint64_t, std::pair<float, int>> domeLevelOf;   // dome bake -> mean linear level of its upper half, sky kind (see g_sunFit)
     remixapi_LightHandle BakeSkyDome(const Draw& d) {
         if (!haveCam || d.psCb.size() < 67 * 16) return nullptr;
         const float O[3] = {cam.position.x, cam.position.y, cam.position.z};
@@ -1359,7 +1414,7 @@ struct Renderer {
             sfDens = -logf(1.0f - a) / zM; sfLim = fog.limit; sfR = g_skyFogReach * fog.farZ; sfH = g_skyFogHeight * sfR;
             for (int k = 0; k < 3; k++) { float x = std::max(0.0f, fog.color[k]); sfT[k] = std::min(1.0f, std::max(0.0f, std::min(x, 0.4f) * 2.1f + std::min(std::max(x, 0.4f), 0.58f) * 1.08f - 0.47f)); }
         }
-        float linMax = 1e-6f; double sh[9][3] = {};
+        float linMax = 1e-6f; double sh[9][3] = {}, lev = 0, levW = 0;
         for (uint32_t y = 0; y < H; y++) {
             float wFog = 0;
             if (sfDens > 0) {
@@ -1370,11 +1425,12 @@ struct Renderer {
             for (uint32_t x = 0; x < W; x++) {
                 size_t o = (size_t)y * W + x;
                 for (int k = 0; k < 3; k++) { float v = std::min(1.0f, std::max(0.0f, M.px[o * 4 + k] + rowc[y * 3 + k] * (1 - A[o]))); v += wFog * (sfT[k] - v); mean[k] += v; v = powf(v, 2.2f); M.px[o * 4 + k] = v; linMax = std::max(linMax, v); }
-                if (kind == 1 && y * 2 < H) {   // the dome's light on the scene: upper hemisphere only, the ground hides the rest
+                if (y * 2 < H) {   // the dome's light on the scene: upper hemisphere only, the ground hides the rest
                     const float lat = (0.5f - (y + 0.5f) / H) * 3.14159265f, az = ((x + 0.5f) / W - 0.5f) * 6.2831853f, cl = cosf(lat);
                     const float dx = cl * cosf(az), dy = sinf(lat), dz = cl * sinf(az), dw = cl * (6.2831853f / W) * (3.14159265f / H);
                     const float b[9] = {0.282095f, 0.488603f * dy, 0.488603f * dz, 0.488603f * dx, 1.092548f * dx * dy, 1.092548f * dy * dz, 0.315392f * (3 * dz * dz - 1), 1.092548f * dx * dz, 0.546274f * (dx * dx - dy * dy)};
                     for (int i = 0; i < 9; i++) for (int k = 0; k < 3; k++) sh[i][k] += (double)M.px[o * 4 + k] * b[i] * dw;
+                    lev += (0.2126 * M.px[o * 4] + 0.7152 * M.px[o * 4 + 1] + 0.0722 * M.px[o * 4 + 2]) * dw; levW += dw;
                 }
             }
         }
@@ -1395,7 +1451,7 @@ struct Renderer {
         uint64_t hsh = Fnv(t.data.data(), t.data.size(), 0xd03eULL + W);
         { const float rad2 = g_skyBakeGain * g_skyDomeGain * (kind == 1 ? g_skyDome1Gain : 1.0f); std::array<float, 27> s2;
           for (int i = 0; i < 9; i++) for (int k = 0; k < 3; k++) s2[i * 3 + k] = (float)sh[i][k] * rad2;
-          sunShOf[hsh] = s2; }
+          sunShOf[hsh] = s2; domeLevelOf[hsh] = {levW > 0 ? (float)(lev / levW) : 0.0f, kind}; }
         if (kind == 1) {
             const float rad = g_skyBakeGain * g_skyDomeGain * g_skyDome1Gain; std::array<float, 27> s;
             for (int i = 0; i < 9; i++) for (int k = 0; k < 3; k++) s[i * 3 + k] = (float)sh[i][k] * rad;
@@ -1416,8 +1472,8 @@ struct Renderer {
         skyDomes.push_back(lh); skyDomeOf[hsh] = lh; domeHashOf[lh] = hsh; const double n = (double)W * H;
         if (kind == 1) { const float up[3] = {0, 1, 0}, side[3] = {0, 0, -1}; float eu[3], es[3]; const auto& s = domeShOf[hsh]; float keep[9][3]; memcpy(keep, g_domeSh, sizeof(keep)); memcpy(g_domeSh, s.data(), sizeof(keep)); DomeIrr(up, eu); DomeIrr(side, es); memcpy(g_domeSh, keep, sizeof(keep));
             Log("sky dome light on the scene: facing up %.3f %.3f %.3f, facing -z %.3f %.3f %.3f (white surface shows)", eu[0], eu[1], eu[2], es[0], es[1], es[2]); }
-        Log("sky dome (kind %d sky, fog limit %.2f, %zu sheets%s): %ux%u %ls from %.0f %.0f %.0f, rows %d..%d covered, mean %.3f %.3f %.3f, radiance %.2f", kind,
-            fog.have ? fog.limit : 0.0f, skyLayers.size(), layer ? "" : " not composited", W, H, name, O[0], O[1], O[2], first, last, mean[0] / n, mean[1] / n, mean[2] / n, domeRad);
+        Log("sky dome (kind %d sky, fog limit %.2f, %zu sheets%s): %ux%u %ls from %.0f %.0f %.0f, rows %d..%d covered, mean %.3f %.3f %.3f, radiance %.2f, level %.3f", kind,
+            fog.have ? fog.limit : 0.0f, skyLayers.size(), layer ? "" : " not composited", W, H, name, O[0], O[1], O[2], first, last, mean[0] / n, mean[1] / n, mean[2] / n, domeRad, levW > 0 ? lev / levW : 0.0);
         return lh;
     }
     remixapi_MaterialHandle BakeSky(const Draw& d, std::vector<remixapi_HardcodedVertex>& verts, std::vector<uint32_t>& idx, uint32_t texId, const float* xf) {
@@ -1483,7 +1539,7 @@ struct Renderer {
             size_t o = (size_t)y * W + x; float tx[4];
             SampleTex(dt, umin + (x + 0.5f) / W * ur, vmin + (y + 0.5f) / H * vr, tx);
             float out[4], vcol[4] = {vc[o * 3], vc[o * 3 + 1], vc[o * 3 + 2], 1.0f};
-            SkyShade(kind, cb, tx, vcol, out, Sky1Fog(PsHash(d)));
+            SkyShade(kind, cb, tx, vcol, out, SkyVar(PsHash(d)));
             if (layer && cov[o]) {
                 float w[3] = {wp[o * 3] - O[0], wp[o * 3 + 1] - O[1], wp[o * 3 + 2] - O[2]}, mx, my, l[4];
                 DirToMap(w, lm.w, lm.h, mx, my); SampleMap(lm, mx, my, l);
@@ -2186,7 +2242,9 @@ struct Renderer {
                 if (!sameScene && !prevStatic.empty()) {
                     if (nSceneLog++ < 40) Log("scene change (%zu static draws, none known): %zu sky parts dropped", nowKeys.size(), sky1Seen.size());
                     sky1Seen.clear(); sky1Baked = nullptr; sky1BakedKey = 0;
+                    fitKeys.clear(); fitSum = LightFit(); sceneFrames = 0; fitFrozen = false; g_sunFitOn = false;
                 }
+                sceneFrames++;
                 prevStatic.clear(); prevStatic.insert(nowKeys.begin(), nowKeys.end());
             }
         }
@@ -2303,7 +2361,14 @@ struct Renderer {
                     if (const char* err = BuildVerts(sc, d, m, verts, idx)) { skipReasons[err]++; lastSkip++; continue; }
                     if (fx) FxAlphaFix(d, verts);
                     BakeScale(verts, scl);
-                    Cached c; c.sky = !fx && !(m.mode & 0x800000) && (part1 || WorldExtent(verts, m.xf) > kSkyExtent);
+                    Cached c; bool shell = false;   // a closed backdrop round the camera, under the sky size (battle arenas: the underwater shell is 2727 wide)
+                    if (sky2 && !d.r.blendEnable && haveCam) {
+                        float lo[3], hi[3]; const float ext = WorldExtent(verts, m.xf, lo, hi), cp[3] = {cam.position.x, cam.position.y, cam.position.z};
+                        shell = ext > 1500.0f && hi[1] - lo[1] > 0.5f * ext;
+                        for (int r = 0; r < 3 && shell; r++) { const float mg = 0.1f * (hi[r] - lo[r]); shell = cp[r] > lo[r] + mg && cp[r] < hi[r] - mg; }
+                    }
+                    c.sky = !fx && !(m.mode & 0x800000) && (part1 || shell || WorldExtent(verts, m.xf) > kSkyExtent);
+                    if (!fx && !c.sky && !in.blend && !(m.mode & 0x800000) && m.vertexColor && g_fxHdr.size() == verts.size() * 4) c.fit = FitOf(verts, m.xf, g_fxHdr);
                     if (c.sky && sky2 && g_skyBake && !skyBase.count(baseKey)) { skyBase[baseKey] = true; key = SkyKey2(baseKey); }
                     if (c.sky && sky2 && g_skyBake && g_skyDome) c.dome = BakeSkyDome(d);
                     if (c.sky && !skyOpaque1.empty() && !fx && !d.r.blendEnable && SkyKind(PsHash(d)) == 1) {   // one bake for all the parts
@@ -2323,6 +2388,7 @@ struct Renderer {
                     it = cache.emplace(key, c).first;
                     if (!c.sky && !fx) { float lo[3], hi[3]; WorldExtent(verts, m.xf, lo, hi); for (int r = 0; r < 3; r++) { bmin[r] = std::min(bmin[r], lo[r]); bmax[r] = std::max(bmax[r], hi[r]); } }
                 }
+                if (!fitFrozen && it->second.fit.n > 0 && fitKeys.insert(key).second) fitSum.Add(it->second.fit);
                 if (it->second.dome) {   // the sky is a dome light: no mesh
                     UseDome(it->second.dome, SkyKind(PsHash(d)) == 1); lastSky++;
                     continue;
@@ -2368,7 +2434,7 @@ struct Renderer {
             lastAlpha += m.alphaRef > 0;
             insts.push_back(in);
         }
-        DropBeamParts();
+        DropBeamParts(); SunFit();
         if (haveCam && insts.size() > 8) {   // diagnostic (12 Dec 2026): the deck's sky dome came and went in the live game
             const int now = domeNow ? 1 : 0;
             if (now != skyStatePrev && nSkyStateLog < 40) { nSkyStateLog++; Log("sky state: dome light %s (blended dome draw %s, fog %s limit %.3f colour %.3f %.3f %.3f, %zu layers, layer key %016llx, %zu draws)", now ? "on" : "OFF",
@@ -2632,28 +2698,39 @@ struct Lights {
     void ClearSun() { if (sunHandle) rx.DestroyLight(sunHandle); sunHandle = nullptr; sunKey = 0; }
     void UpdateSun() {   // see g_sunAuto
         if (g_sunAuto <= 0 || !g_sunShOn) { if (sunHandle) ClearSun(); return; }
-        if (sunKey == (g_sunShKey | 1)) return;
-        ClearSun(); sunKey = g_sunShKey | 1;
+        const uint64_t key = (g_sunShKey | 1) ^ (g_sunFitOn ? g_sunFitKey * 0x9E3779B97F4A7C15ULL : 0) ^ ((uint64_t)lroundf(g_sunFit * 256) << 40) ^ ((uint64_t)lroundf(g_sunNight * 4096) << 20) ^ ((uint64_t)lroundf(g_sunVol * 64) << 54);
+        if (sunKey == key) return;
+        ClearSun(); sunKey = key;
         auto lum = [](const float* c) { return 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2]; };
         const float l0 = lum(g_sunSh[0]); float d[3] = {lum(g_sunSh[3]), lum(g_sunSh[1]) - 0.866f * l0, lum(g_sunSh[2])};
         float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
         // A sky that is brighter towards the horizon all round (Besaid beach: blue above a band of white clouds, no sun in the texture) has a long d
         // that points down, and what is left sideways is noise: raised to the lowest sun height it gave a low blue "sun" from another side with each bake.
         const float side = sqrtf(d[0] * d[0] + d[2] * d[2]);
-        if (l0 <= 0 || len < g_sunClear * l0 || (d[1] < 0 && side < g_sunSide * l0)) { Log("lights: sun from the sky: no clear bright side (%.3f of the sky's level, sideways %.3f, up %.3f), no sun", l0 > 0 ? len / l0 : 0.0f, l0 > 0 ? side / l0 : 0.0f, l0 > 0 ? d[1] / l0 : 0.0f); return; }
-        const float sideShare = side / l0, upShare = d[1] / l0;
-        for (float& v : d) v /= len;
-        const float minY = sinf(g_sunMinElev / 57.29578f);
-        if (d[1] < minY) { float hl = sqrtf(d[0] * d[0] + d[2] * d[2]); if (hl > 1e-5f) { float k = sqrtf(1 - minY * minY) / hl; d[0] *= k; d[2] *= k; } else d[0] = sqrtf(1 - minY * minY); d[1] = minY; }
+        const float sideShare = l0 > 0 ? side / l0 : 0.0f, upShare = l0 > 0 ? d[1] / l0 : 0.0f, clearShare = l0 > 0 ? len / l0 : 0.0f;
+        // From the sky itself: kind 1 skies (painted domes with a sun or a sunset side). Kind 2 (lit shader domes, backdrops) only through the fit.
+        const bool fromSky = g_sunKind == 1 && l0 > 0 && len >= g_sunClear * l0 && !(d[1] < 0 && side < g_sunSide * l0);
+        float strength = g_sunAuto;
+        if (fromSky) {
+            for (float& v : d) v /= len;
+            const float minY = sinf(g_sunMinElev / 57.29578f);
+            if (d[1] < minY) { float hl = sqrtf(d[0] * d[0] + d[2] * d[2]); if (hl > 1e-5f) { float k = sqrtf(1 - minY * minY) / hl; d[0] *= k; d[2] *= k; } else d[0] = sqrtf(1 - minY * minY); d[1] = minY; }
+        } else {
+            const char* why = g_sunFit <= 0 ? "sun-fit is off" : g_sunLevel < g_sunNight ? "night" : !g_sunFitOn ? "the scene's painted light is not fitted yet" : nullptr;
+            if (why) { Log("lights: sun: the sky has no clear bright side (%.3f of its level, sideways %.3f, up %.3f; kind %d, level %.3f) and %s: no sun", clearShare, sideShare, upShare, g_sunKind, g_sunLevel, why); return; }
+            memcpy(d, g_sunFitDir, sizeof(d)); strength = g_sunFit;
+        }
         float keep[9][3], e[3]; memcpy(keep, g_domeSh, sizeof(keep)); memcpy(g_domeSh, g_sunSh, sizeof(keep)); DomeIrr(d, e); memcpy(g_domeSh, keep, sizeof(keep));
-        { const float el = lum(e); for (float& v : e) v = std::max(0.0f, el + (v - el) * g_sunSat); }
+        { const float el = lum(e); for (float& v : e) v = std::max(0.0f, el + (v - el) * g_sunSat);
+          if (!fromSky) { const float warm[3] = {1.00f, 0.96f, 0.88f}; for (int k = 0; k < 3; k++) e[k] = el * warm[k]; } }   // the sky's level on that side, as sunlight
         remixapi_LightInfoDistantEXT dl{}; dl.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_DISTANT_EXT;
         dl.direction = {-d[0], -d[1], -d[2]}; dl.angularDiameterDegrees = g_sunAngle; dl.volumetricRadianceScale = g_sunVol;
-        float sa = sinf(g_sunAngle * 0.5f / 57.29578f), g = g_sunAuto * g_lightScale / (sa * sa);
-        remixapi_LightInfo li{}; li.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO; li.hash = 0x5C17000ULL ^ g_sunShKey; li.pNext = &dl;
+        float sa = sinf(g_sunAngle * 0.5f / 57.29578f), g = strength * g_lightScale / (sa * sa);
+        remixapi_LightInfo li{}; li.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO; li.hash = 0x5C17000ULL ^ key; li.pNext = &dl;
         li.radiance = {e[0] * g, e[1] * g, e[2] * g};
         if (rx.CreateLight(&li, &sunHandle) != REMIXAPI_ERROR_CODE_SUCCESS) sunHandle = nullptr;
-        Log("lights: sun from the sky: light comes from (%.2f %.2f %.2f), %.1f deg up, colour %.3f %.3f %.3f x %.2f, clear side %.2f (sideways %.3f, up %.3f)", d[0], d[1], d[2], asinf(d[1]) * 57.29578f, e[0], e[1], e[2], g_sunAuto, len / l0, sideShare, upShare);
+        if (fromSky) Log("lights: sun from the sky: light comes from (%.2f %.2f %.2f), %.1f deg up, colour %.3f %.3f %.3f x %.2f, clear side %.2f (sideways %.3f, up %.3f)", d[0], d[1], d[2], asinf(d[1]) * 57.29578f, e[0], e[1], e[2], strength, clearShare, sideShare, upShare);
+        else Log("lights: sun from the painted light: comes from (%.2f %.2f %.2f), %.1f deg up, colour %.3f %.3f %.3f x %.2f (sky kind %d, level %.3f, no bright side: clear %.3f, sideways %.3f)", d[0], d[1], d[2], asinf(d[1]) * 57.29578f, e[0], e[1], e[2], strength, g_sunKind, g_sunLevel, clearShare, sideShare);
     }
     void Clear() { for (auto h : handles) rx.DestroyLight(h); handles.clear(); ClearChr(); ClearSun(); }
     void UpdateChr(const float* set) {   // set: 3 x (dir[3], colour[3]); nullptr = keep the last
@@ -2886,7 +2963,7 @@ struct LiveConf {
     static std::string Trim(const std::string& s) { size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n"); return a == std::string::npos ? std::string() : s.substr(a, b - a + 1); }
     void Set(const std::string& k, const std::string& v, int& n) {
         static const struct { const char* name; float* v; } tab[] = {
-            {"beam-lights", &g_beamLights}, {"beam-cone", &g_beamCone}, {"beam-soft", &g_beamSoft}, {"beam-radius", &g_beamRadius}, {"beam-vol", &g_beamVol}, {"beam-keep-cones", &g_beamKeepCones},
+            {"beam-lights", &g_beamLights}, {"beam-cone", &g_beamCone}, {"beam-soft", &g_beamSoft}, {"beam-radius", &g_beamRadius}, {"beam-vol", &g_beamVol}, {"beam-keep-cones", &g_beamKeepCones}, {"sun-fit", &g_sunFit}, {"sun-night", &g_sunNight}, {"sun-vol", &g_sunVol},
             {"fx-lights", &g_fxLights}, {"fx-light-cap", &g_fxLightCap}, {"fx-light-radius", &g_fxLightRadius} };   // fx-lights from 0: only for effects made afterwards
         if (k.rfind("rtx.", 0) == 0) { if (rx.SetConfigVariable) { rx.SetConfigVariable(k.c_str(), v.c_str()); n++; } }
         else if (k.rfind("host.", 0) == 0) { for (auto& e : tab) if (k.substr(5) == e.name) { *e.v = (float)atof(v.c_str()); n++; } }
@@ -3045,6 +3122,8 @@ int main(int argc, char** argv) {
             if (v == "real") { g_fillDome = 1.0f; g_sunAuto = 1.2f; g_sunSat = 0.75f; g_chrAmbient = 0.06f; g_chrTex = 1.15f; g_specular = 2; g_lightsFile = L"lights-real.ini"; g_pbrDir = L"..\\pbr\\dds-all"; }
             continue; }
         if (a == "--sun-auto" && i + 1 < argc) { g_sunAuto = (float)atof(argv[++i]); continue; }
+        if (a == "--sun-fit" && i + 1 < argc) { g_sunFit = (float)atof(argv[++i]); continue; }
+        if (a == "--sun-night" && i + 1 < argc) { g_sunNight = (float)atof(argv[++i]); continue; }
         if (a == "--sun-angle" && i + 1 < argc) { g_sunAngle = (float)atof(argv[++i]); continue; }
         if (a == "--sun-min-elev" && i + 1 < argc) { g_sunMinElev = (float)atof(argv[++i]); continue; }
         if (a == "--sun-clear" && i + 1 < argc) { g_sunClear = (float)atof(argv[++i]); continue; }
