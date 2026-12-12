@@ -1,6 +1,6 @@
 # Status
 
-As of 12 December 2026.
+As of 13 December 2026.
 
 ## Tested
 
@@ -74,8 +74,16 @@ Observations from play on an RTX 5080, not benchmarks.
 - Host frame build: 6 to 8 ms in plain scenes, 14 to 24 ms where many effects are baked each frame.
 - Volumetric haze costs nothing measurable.
 
+## Decided
+
+- The real look is the variant with effect lights: `--look real --fx-lights 2500` (variant 6 of the chooser of
+  12 December, picked on 13 December). `--fx-lights` is still a separate option and off by default in the host; it
+  is not part of the `--look real` bundle yet. Not measured: whether it adds to the frame build time.
+- Compare mode keeps the Remix side clean: no 2D layer there by default (13 December). Menus are the exception and
+  should show on the Remix side. Not built: `uiDual=1` shows all of the 2D layer or none, so text and the minimap
+  come with the menus.
+
 ## Not decided
 
 - Whether the two runtime bugs are reported upstream.
-- Whether the real look becomes the default, and whether compare mode shows the 2D layer on the Remix side by
-  default.
+- Whether the real look becomes the default.

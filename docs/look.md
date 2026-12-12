@@ -109,7 +109,8 @@ real lights on surfaces that respond to light. The painted look stays as the ref
 - An effect the host does not draw stays in the game's 2D layer and shows through solid objects. The fix is always
   to add the shader to the host and, mirrored, to the hook's skip list.
 - **Effect lights** (`--fx-lights`): clusters of glowing effects near the camera become sphere lights, with a cap,
-  so a campfire lights the ground. Off by default; strength calibrated by picture.
+  so a campfire lights the ground. Off by default; strength calibrated by picture. The real look as chosen uses
+  `--fx-lights 2500`.
 - **Beam lights** (`--beam-lights`): each long thin additive cone becomes a real spotlight at its narrow end, and
   the game's cone and core shapes are left out. Visible shafts need the haze from `live.conf`.
 - Camera-fixed effects (logo, credits) go to the 2D layer.
