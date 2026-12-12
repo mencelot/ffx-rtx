@@ -145,6 +145,10 @@ static float g_sunAuto = 0.0f, g_sunAngle = 2.0f, g_sunMinElev = 8.0f, g_sunClea
 static int g_fxUnlit = 1;             // --fx-unlit 0|1 (default 1 since 12 Dec 2026): additive effect sprites take no light (metallic 1: no diffuse
                                       // albedo; emission unchanged). Remix lights blended sprites from its volumetric light, so a real sun behind a
                                       // sprite lit its whole quad: square flares and pyreflies (NOTES 57)
+static float g_fillDome = 0.0f;       // --fill-dome k: a 3D scene without a sky of its own (indoors) gets an even dome light, k x the painted
+                                      // light's average level (0.60 0.56 0.50 in "white surface shows" units). Without it such scenes
+                                      // have no light at all in the relit / real look. Part of --look real (k = 1).
+static bool g_fillDomeTest = false;   // --fill-dome-test: use it in place of the scene's own sky dome (to test it on an outdoor capture)
 static float g_sunSat = 1.0f;         // --sun-sat s: the sky sun's colour saturation (1 = the sky's own colour on that side, 0 = grey of the same brightness)
 static float g_sunVol = 1.0f;         // --sun-vol k: the sky sun's share in Remix's volumetric light (which also lights blended sprites)
 static int g_specular = 0;           // --specular 1: Remix's specular reflections on (rtx.conf turns them off for the game's flat look, NOTES 24)
@@ -1163,6 +1167,21 @@ struct Renderer {
     // as a Remix dome light in place of the dome mesh (primary rays that miss sample it). The sheets reach higher than the
     // dome (black above it otherwise) and the dome's own UVs leave a seam. As a closed emissive sphere mesh it blocked the
     // distant fill light and the scenery went dark (sph1); a dome light casts no shadow and takes no fog.
+    remixapi_LightHandle fillDome = nullptr; bool fillDomeTried = false; std::wstring fillDomePath;
+    remixapi_LightHandle FillDome() {   // see g_fillDome
+        if (fillDomeTried) return fillDome;
+        fillDomeTried = true;
+        Tex t; t.w = 4; t.h = 2; t.fmt = 87; t.subs.push_back(Sub{4, 2, 16, 2, 32}); t.data.assign(32, 255); t.mips = 1;
+        fillDomePath = runDir + L"\\tex\\filldome.dds";
+        if (!WriteDds(fillDomePath, t)) { Log("fill dome: writing the texture failed"); return nullptr; }
+        remixapi_LightInfoDomeEXT dome{}; dome.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_DOME_EXT; dome.colorTexture = fillDomePath.c_str();
+        const float dm[3][4] = {{0, 1, 0, 0}, {0, 0, 1, 0}, {1, 0, 0, 0}}; memcpy(dome.transform.matrix, dm, sizeof(dm));
+        remixapi_LightInfo li{}; li.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO; li.hash = 0xF111D03E0001ULL; li.pNext = &dome;
+        const float k = g_fillDome * g_lightScale; li.radiance = {0.60f * k, 0.56f * k, 0.50f * k};
+        if (rx.CreateLight(&li, &fillDome) != REMIXAPI_ERROR_CODE_SUCCESS || !fillDome) { Log("fill dome: CreateLight failed"); fillDome = nullptr; return nullptr; }
+        Log("fill dome: an even dome light for scenes without a sky, %.2f %.2f %.2f", li.radiance.x, li.radiance.y, li.radiance.z);
+        return fillDome;
+    }
     remixapi_LightHandle domeNow = nullptr; std::vector<remixapi_LightHandle> skyDomes; std::map<uint64_t, remixapi_LightHandle> skyDomeOf;
     std::map<uint64_t, std::array<float, 27>> domeShOf; std::map<remixapi_LightHandle, uint64_t> domeHashOf;
     std::map<uint64_t, std::array<float, 27>> sunShOf;   // every dome bake's harmonics (both sky kinds), for --sun-auto
@@ -2193,7 +2212,9 @@ struct Renderer {
         if (g_skyCamera) { ci.type = REMIXAPI_CAMERA_TYPE_SKY; if (rx.SetupCamera(&ci) != REMIXAPI_ERROR_CODE_SUCCESS) errs++; ci.type = REMIXAPI_CAMERA_TYPE_WORLD; }
         if (rx.SetupCamera(&ci) != REMIXAPI_ERROR_CODE_SUCCESS) errs++;
         if (g_keeper) errs += DrawKeeper();   // never a camera without an instance (see g_keeper)
+        if (g_fillDomeTest) domeNow = nullptr;
         if (domeNow && !hidden && rx.DrawLightInstance(domeNow) != REMIXAPI_ERROR_CODE_SUCCESS) errs++;
+        if (!domeNow && !hidden && !uiOnly && g_fillDome > 0 && insts.size() > 8) { remixapi_LightHandle fd = FillDome(); if (fd && rx.DrawLightInstance(fd) != REMIXAPI_ERROR_CODE_SUCCESS) errs++; }
         for (auto& in : insts) {
             if (hidden && !in.ui) continue;   // black: only the overlay (credits on black)
             remixapi_InstanceInfo ii{}; ii.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO; ii.categoryFlags = in.category | (in.effect ? g_fxCategory : 0); ii.mesh = in.mesh; ii.transform = in.xf; ii.doubleSided = in.oneSided ? 0 : 1;
@@ -2265,7 +2286,7 @@ struct Renderer {
         if (keeperMat) rx.DestroyMaterial(keeperMat);
         keeper = nullptr; keeperMat = nullptr; keeperFailed = false;
         transient.clear(); retired.clear(); cache.clear(); mats.clear(); ddsOf.clear(); insts.clear(); haveCam = false;
-        for (auto h : skyDomes) rx.DestroyLight(h); skyDomes.clear(); skyDomeOf.clear(); domeNow = nullptr; skyBase.clear(); skyLayerIs.clear();
+        if (fillDome) { rx.DestroyLight(fillDome); fillDome = nullptr; } fillDomeTried = false; for (auto h : skyDomes) rx.DestroyLight(h); skyDomes.clear(); skyDomeOf.clear(); domeNow = nullptr; skyBase.clear(); skyLayerIs.clear();
     }
 };
 
@@ -2686,7 +2707,7 @@ int main(int argc, char** argv) {
         if (a == "--chr-cutout" && i + 1 < argc) { g_chrCutout = atoi(argv[++i]); continue; }
         if (a == "--chr-light-max" && i + 1 < argc) { g_chrLightMax = (float)atof(argv[++i]); continue; }
         if (a == "--look" && i + 1 < argc) { std::string v = argv[++i]; ApplyLook(v == "painted");
-            if (v == "real") { g_sunAuto = 1.2f; g_sunSat = 0.75f; g_chrAmbient = 0.06f; g_chrTex = 1.15f; g_specular = 2; g_lightsFile = L"lights-real.ini"; g_pbrDir = L"..\\pbr\\dds-all"; }
+            if (v == "real") { g_fillDome = 1.0f; g_sunAuto = 1.2f; g_sunSat = 0.75f; g_chrAmbient = 0.06f; g_chrTex = 1.15f; g_specular = 2; g_lightsFile = L"lights-real.ini"; g_pbrDir = L"..\\pbr\\dds-all"; }
             continue; }
         if (a == "--sun-auto" && i + 1 < argc) { g_sunAuto = (float)atof(argv[++i]); continue; }
         if (a == "--sun-angle" && i + 1 < argc) { g_sunAngle = (float)atof(argv[++i]); continue; }
@@ -2696,6 +2717,8 @@ int main(int argc, char** argv) {
         if (a == "--fx-unlit" && i + 1 < argc) { g_fxUnlit = atoi(argv[++i]); continue; }
         if (a == "--sun-vol" && i + 1 < argc) { g_sunVol = (float)atof(argv[++i]); continue; }
         if (a == "--sun-sat" && i + 1 < argc) { g_sunSat = (float)atof(argv[++i]); continue; }
+        if (a == "--fill-dome" && i + 1 < argc) { g_fillDome = (float)atof(argv[++i]); continue; }
+        if (a == "--fill-dome-test") { g_fillDomeTest = true; continue; }
         if (a == "--capture" && i + 1 < argc) capPath = argv[++i];
         else if (a == "--live") live = true;
         else if (a == "--window" && i + 1 < argc) sscanf(argv[++i], "%dx%d", &winW, &winH);   // e.g. 1920x1080
