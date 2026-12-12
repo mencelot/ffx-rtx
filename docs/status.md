@@ -33,8 +33,9 @@ Most of the game has not been visited.
 ## Known gaps
 
 **Look**
-- Under water the colours are strong and the surface reads as a dark ceiling; sun strength and colour are not
-  settled.
+- Under water the colours are strong, and the surface seen from below is a dark ceiling. It should mirror the sea
+  bed, as real water does outside a cone of about 49 degrees from straight up (total internal reflection). Sun
+  strength and colour are not settled.
 - Besaid beach: the game's painted shade sheets show as grey see-through triangles; the cove under the cliff is
   very dark.
 - Lightning renders as flat-shaded triangles; the game's glow pass is not reproduced.
