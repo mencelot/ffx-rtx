@@ -159,9 +159,9 @@ static float g_sunAuto = 0.0f, g_sunAngle = 2.0f, g_sunMinElev = 8.0f, g_sunClea
 // least squares fit of the static scenery's vertex colour brightness against the surface normal, taken once per scene (Renderer::SunFit).
 // --sun-fit k: its strength in the units of --sun-auto (0 = off). By picture 0.1 about doubles a beach lit by its sky alone; 0.5 and up wash out
 // under the fixed exposure (replays 12 Dec 2026: mean 73 without, 145 at 0.1, 157 at 0.25, 174 at 1). --sun-night x: no such sun when the sky's mean
-// level (linear, upper half) is below x. --sun-fit-warm w: its colour, from white (0) through the warm white 1.00 0.96 0.88 (1, the default)
-// to a deeper yellow (2.5 = 1.00 0.90 0.70); the brightness of the sky on that side is kept.
-static float g_sunFit = 0.1f, g_sunFitWarm = 1.0f, g_sunNight = 0.04f, g_sunFitMinElev = 30.0f, g_sunFitMaxElev = 80.0f; static bool g_sunFitOn = false;
+// level (linear, upper half) is below x. --sun-fit-warm w: its colour, from white (0) through the warm white 1.00 0.96 0.88 (1) to a deeper
+// yellow (2.5 = 1.00 0.90 0.70, the default: chosen from pictures of the beach and the underwater battle, 13 Dec 2026); the red level is kept.
+static float g_sunFit = 0.1f, g_sunFitWarm = 2.5f, g_sunNight = 0.04f, g_sunFitMinElev = 30.0f, g_sunFitMaxElev = 80.0f; static bool g_sunFitOn = false;
 static float g_sunFitDir[3] = {0.35f, 0.80f, 0.49f}; static uint64_t g_sunFitKey = 0; static float g_sunLevel = 0; static int g_sunKind = 0;
 static int g_fxUnlit = 1;             // --fx-unlit 0|1 (default 1 since 12 Dec 2026): additive effect sprites take no light (metallic 1: no diffuse
                                       // albedo; emission unchanged). Remix lights blended sprites from its volumetric light, so a real sun behind a
@@ -175,6 +175,9 @@ static float g_beamCone = 4.0f, g_beamSoft = 0.5f, g_beamRadius = 2.0f, g_beamMi
                                       // --beam-soft f: share of the cone (0..1, from its edge inwards) over which the light fades in. Remix takes the
                                       // softness in cosine units (smoothstep from cos(cone) to cos(cone) + softness): 0.5 as a plain number left a
                                       // 4 degree cone at 0.007 % of its strength (12 Dec 2026), so the host scales it by 1 - cos(cone).
+static float g_beamDay = 0.0f;        // Beam lights are for night scenes only (decided 13 Dec 2026): a scene whose sky is not night (--sun-night) keeps the
+                                      // game's own beam shapes, and so does a scene without a sky. On the daytime beach three long additive cones had become
+                                      // a spotlight. --beam-day 1: beam lights in every scene.
 static float g_beamKeepCones = 0.0f;  // --beam-keep-cones: with beam lights on, still draw the game's own beam cones and their bright cores. Default:
                                       // they are left out, the real lights replace them (Renderer::DropBeamParts).
 static const float kBeamPartMinLen = 100.0f;   // a thin additive shape at least this long is a beam part (the cores are 188 long, lamp glows under 65)
@@ -1094,8 +1097,12 @@ struct Renderer {
     // The real lights replace the game's fake shafts (decided 12 Dec 2026: where a real light stands in for a beam, the game's
     // painted shape goes): leave out every beam part that lies along a lamp's line. Parts of a cylinder have no narrow end, so the test uses the
     // part's middle and takes either direction.
+    bool beamNight = false; int nBeamDayLog = 0;   // this scene's sky is night; kept on frames of the same scene that draw no sky
+    bool BeamsOn() const { return g_beamLights > 0 && (beamNight || g_beamDay > 0); }
     void DropBeamParts() {
-        if (!(g_beamLights > 0) || g_beamKeepCones > 0 || fxBeams.empty()) return;
+        if (domeNow) beamNight = g_sunLevel < g_sunNight; else if (!sameScene) beamNight = false;
+        if (g_beamLights > 0 && !BeamsOn() && !fxBeams.empty() && nBeamDayLog < 4) { nBeamDayLog++; Log("beam lights: not a night scene (%s, level %.3f, night under %.3f): the game's %zu beam shapes are drawn as they are", domeNow ? "sky" : "no sky", domeNow ? g_sunLevel : 0.0f, g_sunNight, fxBeams.size()); }
+        if (!BeamsOn() || g_beamKeepCones > 0 || fxBeams.empty()) return;
         size_t kept = 0, dropped = 0;
         for (size_t i = 0; i < insts.size(); i++) {
             bool drop = false;
@@ -2196,7 +2203,7 @@ struct Renderer {
         }
         for (size_t i = used; i < fxLightH.size(); i++) if (fxLightH[i]) { rx.DestroyLight(fxLightH[i]); fxLightH[i] = nullptr; }
         size_t usedB = 0;
-        if (g_beamLights > 0 && haveCam && !hidden && !fxBeams.empty()) {
+        if (BeamsOn() && haveCam && !hidden && !fxBeams.empty()) {
             std::vector<FxBeam> keep;   // one light per lamp: the game draws a long faint cone and a short bright core along the same line
             for (const FxBeam& b : fxBeams) {
                 if (!b.on) continue;
@@ -2974,7 +2981,7 @@ struct LiveConf {
     static std::string Trim(const std::string& s) { size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n"); return a == std::string::npos ? std::string() : s.substr(a, b - a + 1); }
     void Set(const std::string& k, const std::string& v, int& n) {
         static const struct { const char* name; float* v; } tab[] = {
-            {"beam-lights", &g_beamLights}, {"beam-cone", &g_beamCone}, {"beam-soft", &g_beamSoft}, {"beam-radius", &g_beamRadius}, {"beam-vol", &g_beamVol}, {"beam-keep-cones", &g_beamKeepCones}, {"sun-fit", &g_sunFit}, {"sun-fit-warm", &g_sunFitWarm}, {"sun-night", &g_sunNight}, {"sun-vol", &g_sunVol},
+            {"beam-lights", &g_beamLights}, {"beam-cone", &g_beamCone}, {"beam-soft", &g_beamSoft}, {"beam-radius", &g_beamRadius}, {"beam-vol", &g_beamVol}, {"beam-keep-cones", &g_beamKeepCones}, {"beam-day", &g_beamDay}, {"sun-fit", &g_sunFit}, {"sun-fit-warm", &g_sunFitWarm}, {"sun-night", &g_sunNight}, {"sun-vol", &g_sunVol},
             {"fx-lights", &g_fxLights}, {"fx-light-cap", &g_fxLightCap}, {"fx-light-radius", &g_fxLightRadius} };   // fx-lights from 0: only for effects made afterwards
         if (k.rfind("rtx.", 0) == 0) { if (rx.SetConfigVariable) { rx.SetConfigVariable(k.c_str(), v.c_str()); n++; } }
         else if (k.rfind("host.", 0) == 0) { for (auto& e : tab) if (k.substr(5) == e.name) { *e.v = (float)atof(v.c_str()); n++; } }
@@ -3152,6 +3159,7 @@ int main(int argc, char** argv) {
         if (a == "--beam-radius" && i + 1 < argc) { g_beamRadius = (float)atof(argv[++i]); continue; }
         if (a == "--beam-vol" && i + 1 < argc) { g_beamVol = (float)atof(argv[++i]); continue; }
         if (a == "--beam-keep-cones") { g_beamKeepCones = 1.0f; continue; }
+        if (a == "--beam-day" && i + 1 < argc) { g_beamDay = (float)atof(argv[++i]); continue; }
         if (a == "--conf" && i + 1 < argc) { g_confArgs.push_back(argv[++i]); continue; }
         if (a == "--no-fx-more") { g_fxMore = false; continue; }
         if (a == "--fx-prem-gain" && i + 1 < argc) { g_fxPremGain = (float)atof(argv[++i]); continue; }

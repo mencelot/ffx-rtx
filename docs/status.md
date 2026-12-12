@@ -34,8 +34,7 @@ Most of the game has not been visited.
 
 **Look**
 - Under water the colours are strong, and the surface seen from below is a dark ceiling. It should mirror the sea
-  bed, as real water does outside a cone of about 49 degrees from straight up (total internal reflection). Sun
-  strength and colour are not settled.
+  bed, as real water does outside a cone of about 49 degrees from straight up (total internal reflection).
 - Besaid beach: the game's painted shade sheets show as grey see-through triangles; the cove under the cliff is
   very dark.
 - Lightning renders as flat-shaded triangles; the game's glow pass is not reproduced.
@@ -83,9 +82,11 @@ Observations from play on an RTX 5080, not benchmarks.
   should show on the Remix side. Not built: `uiDual=1` shows all of the 2D layer or none, so text and the minimap
   come with the menus.
 
+- The daytime sun is warm: `--sun-fit-warm 2.5` (1.00 0.90 0.70) is the host's default, at the strength it had
+  (0.1). Chosen on 13 December from replays of the beach and the underwater battle; not seen live yet.
+- Beam lights are for night scenes only.
 - The two runtime bugs are not reported upstream for now (13 December).
 
 ## Not decided
 
 - Whether the real look becomes the default.
-- Sun strength and colour.

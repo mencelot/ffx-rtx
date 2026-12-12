@@ -74,9 +74,10 @@ real lights on surfaces that respond to light. The painted look stays as the ref
   round has no sun in it.
 - **From the painted light** (`--sun-fit`): a daytime sky without a bright side still gets a sun. Its direction is
   a least-squares fit of the static scenery's vertex colour brightness against the surface normal, once per scene,
-  with the elevation kept between 30 and 80 degrees. Its colour is a warm white, not the sky's:
-  `--sun-fit-warm` goes from white (0) through the default (1 = 1.00 0.96 0.88) to a deeper yellow. Both numbers
-  can be changed live (`host.sun-fit`, `host.sun-fit-warm`).
+  with the elevation kept between 30 and 80 degrees. Its colour is a warm yellow-white, not the sky's:
+  `--sun-fit-warm` goes from white (0) through 1.00 0.96 0.88 (1) to the default 1.00 0.90 0.70 (2.5), which was
+  chosen from pictures of the beach and the underwater battle. Strength and colour can be changed live
+  (`host.sun-fit`, `host.sun-fit-warm`).
 - **Night gets no sun.** Night is a dome whose upper half has a mean linear level under `--sun-night` (0.04).
 - The sun takes no part in the volumetric light (`--sun-vol 0`), or it lays a veil over any scene with haze on.
 - Strength is chosen by picture; under the fixed exposure the response is strongly compressed.
@@ -114,7 +115,9 @@ real lights on surfaces that respond to light. The painted look stays as the ref
   so a campfire lights the ground. Off by default; strength calibrated by picture. The real look as chosen uses
   `--fx-lights 2500`.
 - **Beam lights** (`--beam-lights`): each long thin additive cone becomes a real spotlight at its narrow end, and
-  the game's cone and core shapes are left out. Visible shafts need the haze from `live.conf`.
+  the game's cone and core shapes are left out. Visible shafts need the haze from `live.conf`. Night scenes only:
+  a scene whose sky is not night (`--sun-night`), or that has no sky, keeps the game's own shapes (`--beam-day 1`
+  lifts this).
 - Camera-fixed effects (logo, credits) go to the 2D layer.
 - Open: lightning arrives as flat-shaded triangles without the game's glow pass; about 50 effect shader types are
   not translated (see ffx-engine.md).

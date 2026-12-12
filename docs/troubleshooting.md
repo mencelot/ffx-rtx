@@ -16,6 +16,7 @@ The first tool for almost all of these is a captured frame (`runs\dump.req`, see
 | Light goes out and comes back as the player walks | The sky is in parts that the game culls; unrecognised parts are walls, and the gap lets light in | Add the sky's shader to the sky lists; the dome is built from every part seen in the scene |
 | Sky turns flat grey for a while, then recovers | The scene's own dome dropped out and the indoor fill dome took over (log: "fill dome") | The blended dome needs its own cache entry when it is the frame's dome; check which sky draws the frame has |
 | A scene without sky is black (real look) | No light at all indoors | `--fill-dome` (part of `--look real`) |
+| A spotlight in a daytime scene that has no lamps | Beam lights were on for every scene, and long thin additive cones are not only searchlights (Besaid beach: three cones became one lamp) | Beam lights apply to night scenes only; `--beam-day 1` for a scene that needs them by day |
 | Daytime scene has soft light but no sun | The sky texture shows no bright side | The sun is fitted from the painted light (`--sun-fit`). No recognised sky means no sun: fix the sky first |
 | Sunlit look at night, or brightness swings with position | Fixed lights tuned for one scene are applied to all | Keep scene-specific light sets out of `lights.ini`; lights should come from the scene |
 | Milky veil over a daytime scene; garish colour under water | The sun lights the volumetric haze | `--sun-vol 0` (default), or haze off in `live.conf` |
