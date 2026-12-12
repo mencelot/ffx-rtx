@@ -126,8 +126,9 @@ real lights on surfaces that respond to light. The painted look stays as the ref
 - The stack sum of a connected sheet is taken a little inside each grid point's own triangle
   (`--fx-bake-nudge`), or every shared edge counts the layer twice and shows as a seam. Piles of indexed quads
   keep the old count, which the intro was tuned with.
-- Open: the game's glow pass is not reproduced; about 50 effect shader types are not translated (see
-  ffx-engine.md).
+- The game's glow pass is not translated. The runtime's bloom stands in for it in every scene (`rtx.bloom` in
+  `host/rtx.conf`), although the game glows in some scenes only (on in the Submerged Ruins, off in the intro).
+- Open: about 50 effect shader types are not translated (see ffx-engine.md).
 
 ## 2D layer, fades, black frames
 

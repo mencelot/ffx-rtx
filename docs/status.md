@@ -37,8 +37,8 @@ Most of the game has not been visited.
   bed, as real water does outside a cone of about 49 degrees from straight up (total internal reflection).
 - Besaid beach: the game's painted shade sheets show as grey see-through triangles; the cove under the cliff is
   very dark.
-- Lightning in the Submerged Ruins is a smooth violet cloud on replays now; not seen live, and the game's glow
-  pass is still not reproduced. Lightning of other scenes has not been met.
+- Lightning in the Submerged Ruins is a smooth violet cloud on replays now; not seen live (no save point near it).
+  Lightning of other scenes has not been met.
 - Fog banks are much fainter than in the original, because the game blends them towards a colour and the host can
   only add light. Remix distance fog cannot express the game's fog ceiling.
 - Characters: bright cloth is over the game's level in the painted look; face shader variants with layered
@@ -86,6 +86,8 @@ Observations from play on an RTX 5080, not benchmarks.
 - The daytime sun is warm: `--sun-fit-warm 2.5` (1.00 0.90 0.70) is the host's default, at the strength it had
   (0.1). Chosen on 13 December from replays of the beach and the underwater battle; not seen live yet.
 - Beam lights are for night scenes only.
+- Glow: the runtime's bloom is on in `host/rtx.conf` (threshold 0.25, intensity 1.0) as a stand-in for the game's
+  glow pass. Chosen on 13 December from replays; the difference is small. Not seen live yet.
 - The two runtime bugs are not reported upstream for now (13 December).
 
 ## Not decided
