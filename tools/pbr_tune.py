@@ -28,7 +28,9 @@ SHINE = {"matte": 0.04, "satin": 0.0, "glossy": -0.18, "wet": -0.30, "": 0.0}
 RELIEF = {"flat": 0.35, "low": 0.65, "medium": 1.0, "high": 1.25, "": 1.0}
 DEFAULT_SCENERY = (0.80, 0.60, 0)      # not classified yet: a matt, moderately bumpy surface
 DEFAULT_CHARACTER = (0.66, 0.25, 0)    # not classified yet: skin, cloth and hair in one picture
-VERSION = "1"
+VERSION = "3"   # 2: whole-texture metal only when the class is sure and the picture holds nothing but metal
+                # 3: no gold-by-colour mask on people and creatures (it caught skin, blond hair, fur and yellow cloth: Kimahri's mane
+                #    black, Lulu's skin silver under the real light, 12 Dec 2026)
 
 def halve(a):
     h, w = a.shape[:2]
@@ -75,21 +77,29 @@ def recipe(cls, path):
     if cls is None:
         r, s, m = DEFAULT_CHARACTER if path.startswith(("chr/", "event/")) else DEFAULT_SCENERY
         return r, s, m, False, "v%s default" % VERSION
-    mat, present, parts, layout, shine, relief = cls
+    mat, present, parts, layout, shine, relief, conf = cls
     if mat in NO_MAPS or mat not in MATERIALS: return None
     r, s, m = MATERIALS[mat]
     others = [x for x in present.split(",") if x in MATERIALS and x != mat]
     if layout == "character_atlas" and others:   # several materials in one picture: lean towards the mix
         r = 0.6 * r + 0.4 * sum(MATERIALS[x][0] for x in others) / len(others); s = min(s, 0.35); m = 0
+    # Metal for the whole picture is the costliest mistake under path tracing (leather or paint turned into a mirror), so it needs a
+    # sure class and no other kind of material in the picture; otherwise the metal's roughness stays and the metal flag goes.
+    if m and (conf == "low" or any(not x.startswith("metal") for x in others)): m = 0
     r = min(1.0, max(0.05, r + SHINE.get(shine, 0.0))); s *= RELIEF.get(relief, 1.0)
-    gold = "gold" in parts.split(",") and not m
-    return r, s, m, gold, "v%s %s|%s|%s|%s|%s|%s" % (VERSION, mat, present, parts, layout, shine, relief)
+    living = layout == "character_atlas" or path.startswith(("chr/pc/", "chr/npc/", "chr/mon/", "chr/sum/", "event/"))
+    gold = "gold" in parts.split(",") and not m and not living
+    return r, s, m, gold, "v%s %s|%s|%s|%s|%s|%s|%s" % (VERSION, mat, present, parts, layout, shine, relief, conf)
 
 def make(job):
     from PIL import Image, ImageFilter
     hh, path, cls, root, dst = job
     rec = recipe(cls, path)
-    if rec is None: return hh, "none"
+    if rec is None:   # not a surface: maps made before its class arrived are set aside, not loaded
+        for letter in "nrm":
+            old = os.path.join(dst, hh + "_" + letter + ".dds")
+            if os.path.exists(old): os.replace(old, old + ".unused")
+        return hh, "none"
     level, strength, metal, gold, sig = rec
     try:
         n = np.asarray(Image.open(os.path.join(root, "maps", hh + "_normal_dx.png")).convert("RGB"), np.float32) / 255.0 * 2.0 - 1.0
@@ -107,7 +117,7 @@ def make(job):
         elif gold:   # gold-coloured parts of a mixed texture: yellow to orange, saturated, not dark
             src = Image.open(os.path.join(root, "src", hh + ".png")).convert("RGB").resize((r.shape[1], r.shape[0]), Image.LANCZOS)
             hsv = np.asarray(src.convert("HSV"), np.float32) / 255.0
-            k = ((hsv[:, :, 0] > 0.07) & (hsv[:, :, 0] < 0.17) & (hsv[:, :, 1] > 0.42) & (hsv[:, :, 2] > 0.38)).astype(np.float32)
+            k = ((hsv[:, :, 0] > 0.07) & (hsv[:, :, 0] < 0.17) & (hsv[:, :, 1] > 0.50) & (hsv[:, :, 2] > 0.38)).astype(np.float32)
             mm = np.asarray(Image.fromarray((k * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(1.5)), np.float32) / 255.0
             if mm.mean() < 0.01: mm = None
             else: r = r * (1 - mm) + np.clip(0.32 + (g - g.mean()) * 1.25, 0.03, 1.0) * mm
@@ -133,7 +143,7 @@ def main():
     classes = {}
     if (root / "classes.tsv").exists():
         for l in open(root / "classes.tsv", encoding="utf-8").read().splitlines()[1:]:
-            p = l.split("\t"); classes[p[1]] = (p[2], p[3], p[4], p[5], p[6], p[7])
+            p = l.split("\t"); classes[p[1]] = (p[2], p[3], p[4], p[5], p[6], p[7], p[8])
     state = {}
     if (dst / "state.tsv").exists():
         for l in open(dst / "state.tsv", encoding="utf-8").read().splitlines():

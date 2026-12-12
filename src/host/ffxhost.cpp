@@ -145,6 +145,7 @@ static float g_sunAuto = 0.0f, g_sunAngle = 2.0f, g_sunMinElev = 8.0f, g_sunClea
 static int g_fxUnlit = 1;             // --fx-unlit 0|1 (default 1 since 12 Dec 2026): additive effect sprites take no light (metallic 1: no diffuse
                                       // albedo; emission unchanged). Remix lights blended sprites from its volumetric light, so a real sun behind a
                                       // sprite lit its whole quad: square flares and pyreflies (NOTES 57)
+static float g_sunSat = 1.0f;         // --sun-sat s: the sky sun's colour saturation (1 = the sky's own colour on that side, 0 = grey of the same brightness)
 static float g_sunVol = 1.0f;         // --sun-vol k: the sky sun's share in Remix's volumetric light (which also lights blended sprites)
 static int g_specular = 0;           // --specular 1: Remix's specular reflections on (rtx.conf turns them off for the game's flat look, NOTES 24)
 static void DomeIrr(const float n[3], float e[3]) {
@@ -2321,6 +2322,7 @@ struct Lights {
         const float minY = sinf(g_sunMinElev / 57.29578f);
         if (d[1] < minY) { float hl = sqrtf(d[0] * d[0] + d[2] * d[2]); if (hl > 1e-5f) { float k = sqrtf(1 - minY * minY) / hl; d[0] *= k; d[2] *= k; } else d[0] = sqrtf(1 - minY * minY); d[1] = minY; }
         float keep[9][3], e[3]; memcpy(keep, g_domeSh, sizeof(keep)); memcpy(g_domeSh, g_sunSh, sizeof(keep)); DomeIrr(d, e); memcpy(g_domeSh, keep, sizeof(keep));
+        { const float el = lum(e); for (float& v : e) v = std::max(0.0f, el + (v - el) * g_sunSat); }
         remixapi_LightInfoDistantEXT dl{}; dl.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_DISTANT_EXT;
         dl.direction = {-d[0], -d[1], -d[2]}; dl.angularDiameterDegrees = g_sunAngle; dl.volumetricRadianceScale = g_sunVol;
         float sa = sinf(g_sunAngle * 0.5f / 57.29578f), g = g_sunAuto * g_lightScale / (sa * sa);
@@ -2684,7 +2686,7 @@ int main(int argc, char** argv) {
         if (a == "--chr-cutout" && i + 1 < argc) { g_chrCutout = atoi(argv[++i]); continue; }
         if (a == "--chr-light-max" && i + 1 < argc) { g_chrLightMax = (float)atof(argv[++i]); continue; }
         if (a == "--look" && i + 1 < argc) { std::string v = argv[++i]; ApplyLook(v == "painted");
-            if (v == "real") { g_sunAuto = 1.5f; g_specular = 2; g_lightsFile = L"lights-real.ini"; g_pbrDir = L"..\\pbr\\dds-all"; }
+            if (v == "real") { g_sunAuto = 1.2f; g_sunSat = 0.75f; g_chrAmbient = 0.06f; g_chrTex = 1.15f; g_specular = 2; g_lightsFile = L"lights-real.ini"; g_pbrDir = L"..\\pbr\\dds-all"; }
             continue; }
         if (a == "--sun-auto" && i + 1 < argc) { g_sunAuto = (float)atof(argv[++i]); continue; }
         if (a == "--sun-angle" && i + 1 < argc) { g_sunAngle = (float)atof(argv[++i]); continue; }
@@ -2693,6 +2695,7 @@ int main(int argc, char** argv) {
         if (a == "--specular" && i + 1 < argc) { g_specular = atoi(argv[++i]); continue; }
         if (a == "--fx-unlit" && i + 1 < argc) { g_fxUnlit = atoi(argv[++i]); continue; }
         if (a == "--sun-vol" && i + 1 < argc) { g_sunVol = (float)atof(argv[++i]); continue; }
+        if (a == "--sun-sat" && i + 1 < argc) { g_sunSat = (float)atof(argv[++i]); continue; }
         if (a == "--capture" && i + 1 < argc) capPath = argv[++i];
         else if (a == "--live") live = true;
         else if (a == "--window" && i + 1 < argc) sscanf(argv[++i], "%dx%d", &winW, &winH);   // e.g. 1920x1080
