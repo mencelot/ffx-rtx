@@ -34,6 +34,25 @@ def set_game_display(w, h, mode):
         print(f"game display: {w}*{h} {mode} VQ_HIGH", flush=True)
     except Exception as e: print("game display not set:", e, flush=True)
 
+LAUNCHER = "FFX&X-2_LAUNCHER.exe"
+def launcher_pids():
+    """Running copies of the game's launcher (its menu with PLAY and SETTING)."""
+    try:
+        out = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {LAUNCHER}", "/FO", "CSV", "/NH"], capture_output=True, text=True).stdout
+        return {int(p[1]) for p in (l.replace('"', "").split(",") for l in out.splitlines()) if len(p) > 1 and p[1].isdigit()}
+    except Exception: return set()
+
+def close_new_launchers(before, wait=6.0):
+    """FFX.exe starts its launcher again when it exits by itself (Alt+F4, quit): close the copies that were not there
+    before this run (12 Dec 2026, the user: "when i exit the game its menu comes up")."""
+    t0 = time.time(); closed = set()
+    while time.time() - t0 < wait:
+        for pid in launcher_pids() - before - closed:
+            subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True); closed.add(pid)
+        if closed: break
+        time.sleep(0.5)
+    if closed: print("closed the game's launcher that came up on exit:", sorted(closed), flush=True)
+
 def arrange_side():
     """Side by side, both always on top: the Remix picture at the top left, the game's own window right of it."""
     import ctypes; from ctypes import wintypes as wt
@@ -53,15 +72,15 @@ def main():
     ap.add_argument("--fullscreen", action="store_true"); ap.add_argument("--window", default="1920x1080"); ap.add_argument("--host-args", default="")
     ap.add_argument("--windowed", action="store_true", help="(default now; kept for old command lines)")
     ap.add_argument("--side", action="store_true", help="compare run: the game keeps its own 3D picture (uiLayer=0), its window right of the Remix window, both on top")
-    ap.add_argument("--game-res", default="", help="fullscreen run: the base game's own size instead of the monitor's, windowed (1280x720), to compare")
+    ap.add_argument("--game-res", default="", help="fullscreen run: the base game's own size. Default 1280x720 windowed (as before 12 Dec 2026); WxH = that size windowed; monitor = the monitor's size, borderless (4K here: a sharp 2D layer)")
     ap.add_argument("--hook-ini", default="", help="extra hook.ini lines, comma separated (uiDumpEvery=150,uiLayer=0)")
     a = ap.parse_args()
-    old_ini = INI.read_text() if INI.exists() else None
+    old_ini = INI.read_text() if INI.exists() else None; launchers_before = launcher_pids()
     ffxctl.cmd_kill(a); time.sleep(1.5)
     crashfiles.archive()   # earlier runs' crash dumps out of host/ (moved to runs/crashes/<time>)
     ffxctl.cmd_hook(argparse.Namespace(action="on"))
-    if a.fullscreen and a.game_res: set_game_display(*[int(x) for x in a.game_res.split("x")], "SM_WINDOW")
-    elif a.fullscreen: set_game_display(*screen_size(), "SM_BORDERLESS")   # the base game at the monitor's size, borderless; the Remix picture covers it
+    if a.fullscreen and a.game_res == "monitor": set_game_display(*screen_size(), "SM_BORDERLESS")   # the base game at the monitor's size, borderless; the Remix picture covers it
+    elif a.fullscreen and a.game_res: set_game_display(*[int(x) for x in a.game_res.split("x")], "SM_WINDOW")
     elif a.side: set_game_display(*[int(x) for x in a.window.split("x")], "SM_WINDOW")   # compare run: same size as the Remix window
     else: set_game_display(1280, 720, "SM_WINDOW")
     INI.write_text(LIVE_INI + ("uiLayer=0\n" if a.side else "") + "".join(l.strip() + "\n" for l in a.hook_ini.split(",") if l.strip()))
@@ -84,6 +103,7 @@ def main():
         print("host exited" if host.poll() is not None else "game exited", f"after {time.time() - t0:.0f} s", flush=True)
     finally:
         ffxctl.cmd_kill(a)
+        close_new_launchers(launchers_before)
         hw = ffxctl.user32.FindWindowW("ffxhost", None)   # the host waits for a new game: ask it to close (clean Remix shutdown)
         if hw and host.poll() is None: ffxctl.user32.PostMessageW(hw, 0x0010, 0, 0)
         try: host.wait(timeout=40)
