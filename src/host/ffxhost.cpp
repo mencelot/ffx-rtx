@@ -118,6 +118,8 @@ static float g_chrLightGamma = 1.4f; // --chr-light-gamma g: the exponent of tha
 static float g_chrLightMax = 1.6f;   // --chr-light-max m: light sums above m are clipped
 static float g_envAmbient = 0.0f;   // --env-ambient k: the scenery emits texture x vertex colour x k: the flat ambient part of the game's baked light
                                     // (fit: 0.47 0.45 0.41), which no Remix light supplies (a wide distant light has no effect, 12 Dec 2026)
+static std::wstring g_pbrDir;      // --pbr-dir <folder>: <texture hash>_n.dds (octahedral normals), _r.dds (roughness), _m.dds (metal) for the
+                                   // opaque and character materials, made by tools\pbr_export.py, pbrify_ffx.py, pbr_dds.py (NOTES 52)
 static float g_roughness = 0.7f;   // --roughness r: opaque materials' roughness
 static float g_chrTex = 1.6f;       // --chr-tex k: character (skinned) albedo textures scaled by k in their own (gamma) space:
                                     // the game lights characters apart (phyrechrlit key ~1.35, in gamma space)
@@ -1398,6 +1400,20 @@ struct Renderer {
         } else if (texId && nTexMissing++ < 12) Log("texture %u: not in the scene (material gets a white albedo)", texId);
         return &(ddsOf[dkey] = tf);
     }
+    // PBR maps of a texture (see g_pbrDir), found by the hash of its unscaled content: the name pbr_export.py gave its picture.
+    struct PbrFiles { std::wstring n, r, m; };
+    std::map<uint32_t, PbrFiles> pbrOf; int nPbr = 0;
+    const PbrFiles* PbrFor(uint32_t texId) {
+        auto pi = pbrOf.find(texId); if (pi != pbrOf.end()) return &pi->second;
+        PbrFiles pf; auto tit = sc.texs.find(texId);
+        if (tit != sc.texs.end() && !g_pbrDir.empty()) {
+            const Tex& t = tit->second; wchar_t name[40]; swprintf(name, 40, L"\\%016llx_", (unsigned long long)Fnv(t.data.data(), t.data.size(), t.fmt * 31ULL + t.w));
+            const std::wstring base = g_pbrDir + name; std::wstring* slot[3] = {&pf.n, &pf.r, &pf.m}; const wchar_t* ext[3] = {L"n.dds", L"r.dds", L"m.dds"};
+            for (int k = 0; k < 3; k++) { std::wstring p = base + ext[k]; if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) *slot[k] = p; }
+            if (!pf.n.empty() || !pf.r.empty() || !pf.m.empty()) nPbr++;
+        }
+        return &(pbrOf[texId] = pf);
+    }
     static constexpr uint32_t kProbeBandsTex = 0xFFFFFFF0u;
     // Emission mask copy of an effect texture (see WriteMaskDds) for the baked pieces.
     const TexFile* MaskDdsFor(uint32_t texId) {
@@ -1490,6 +1506,13 @@ struct Renderer {
         int mk = key.second; mi.hash = Fnv(&mk, sizeof(mk), tf->hash ? tf->hash : 0xFF0000ULL + texId);   // content based: stable across runs
         mi.albedoTexture = tf->path.empty() ? nullptr : tf->path.c_str();
         mi.emissiveIntensity = (mode & 2) ? ((mode & 0x10000) ? g_uiIntensity : g_skyEmissive) : 0; mi.emissiveColorConstant = {0, 0, 0};   // 0x10000: opaque overlay
+        if (!g_pbrDir.empty() && !(mode & (2 | 4 | 8 | 0x10000))) {   // not sky, effects, 2D layer, overlay
+            const PbrFiles* pf = PbrFor(texId);
+            if (!pf->n.empty()) mi.normalTexture = pf->n.c_str();
+            if (!pf->r.empty()) op.roughnessTexture = pf->r.c_str();
+            if (!pf->m.empty()) { op.metallicTexture = pf->m.c_str(); op.metallicConstant = 1; }
+            const uint32_t pk = 0x50425200u | (!pf->n.empty() ? 1 : 0) | (!pf->r.empty() ? 2 : 0) | (!pf->m.empty() ? 4 : 0); mi.hash = Fnv(&pk, sizeof(pk), mi.hash);
+        }
         if (mode & 2) { mi.emissiveTexture = mi.albedoTexture; mi.albedoTexture = nullptr; }   // emissive only: the albedo texture
                                                                                              // overrode the black constant (lit sky)
         if (mode & 4) {   // effect: emissive = constant colour (from COLOR0, see MakeFxMesh) masked by the blend opacity
@@ -2606,6 +2629,7 @@ int main(int argc, char** argv) {
         if (a == "--chr-light" && i + 1 < argc) { g_chrLight = atoi(argv[++i]); continue; }
         if (a == "--chr-light-gain" && i + 1 < argc) { g_chrLightGain = (float)atof(argv[++i]); continue; }
         if (a == "--chr-light-gamma" && i + 1 < argc) { g_chrLightGamma = (float)atof(argv[++i]); continue; }
+        if (a == "--pbr-dir" && i + 1 < argc) { std::string v = argv[++i]; g_pbrDir.assign(v.begin(), v.end()); while (!g_pbrDir.empty() && (g_pbrDir.back() == L'\\' || g_pbrDir.back() == L'/')) g_pbrDir.pop_back(); continue; }
         if (a == "--chr-hair-cull" && i + 1 < argc) { g_chrHairCull = atoi(argv[++i]); continue; }
         if (a == "--chr-cutout" && i + 1 < argc) { g_chrCutout = atoi(argv[++i]); continue; }
         if (a == "--chr-light-max" && i + 1 < argc) { g_chrLightMax = (float)atof(argv[++i]); continue; }
