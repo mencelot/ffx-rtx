@@ -335,6 +335,9 @@ static int g_waterHull = 1;              // --water-hull 0|1 (1, chosen 13 Dec 2
                                         // runtime showed the salvage ship's hull as a dark patch with a straight edge in the sea. A lagoon over its bed
                                         // (Besaid) is not open sea and keeps its bed
 static float g_waterHullCover = 0.2f;   // --water-hull-cover f. Covered share of the outline: salvage deck 0.10, Besaid beach 0.27, Besaid lagoon 0.97
+static float g_waterHorizon = 10.0f;    // --water-horizon k (10; 0 = the game's ring): a water mesh that is not flat and rings the flat sea (Besaid's horizon ring: a steep band at
+                                        // the map's edge that the game fades in with vertex alpha to fake the distant sea) is replaced by the flat sea
+                                        // carried on to k times its size: as real water the ring was a dark strip along the horizon
 static float g_waterFloor = 50.0f;      // --water-floor d (50, chosen 13 Dec 2026; 0 = none): an opaque dark plane under flat water seen from above, d below it and below all scenery: open sea
                                         // has nothing under it, and the runtime's transmission (PSTR) then shows the sky through it (salvage deck)
 static bool g_waterScroll = true;                       // --no-water-scroll: no UV scroll (the shader's o3.xy = v5 + cb68.xy x GlobalTime); the sheet is built every frame either way
@@ -1702,6 +1705,8 @@ struct Renderer {
     remixapi_MaterialHandle floorMat = nullptr;
     struct WaterBox { float y, lo[2], hi[2]; }; std::vector<WaterBox> waterBoxes;   // --water-hull: this frame's flat water seen from above (y, x / z extent)
     struct HullCand { size_t i; float lo[3], hi[3]; uint32_t seq; }; std::vector<HullCand> hullCand; int hullLogged = -1, nHullLog = 0;
+    struct FlatSea { bool have = false; float y = 0, k = 0.1f, wind = 1; uint32_t tex = 0; int mode = 0, alphaRef = 0; Inst in{}; } flatSea;   // --water-horizon
+    std::vector<HullCand> skirtCand; int nHorizonLog = 0;
     float bmin[3] = {1e30f, 1e30f, 1e30f}, bmax[3] = {-1e30f, -1e30f, -1e30f};
 
     const TexFile* DdsFor(uint32_t texId, float scale = 1.0f) {
@@ -2589,11 +2594,14 @@ struct Renderer {
                     BgDepthAdd(X[0] * p[0] + X[1] * p[1] + X[2] * p[2] + X[3], X[4] * p[0] + X[5] * p[1] + X[6] * p[2] + X[7], X[8] * p[0] + X[9] * p[1] + X[10] * p[2] + X[11]); }
                 int mode = m.mode;
                 if (!m.skinned && !fx && !(m.mode & 0x800000) && WorldExtent(verts, m.xf) > kSkyExtent) { mode |= 2; lastSky++; }
+                int waterKind = 0; float wlo[3] = {0, 0, 0}, whi[3] = {0, 0, 0};   // 1: flat, seen from above; 2: not flat, camera above its bottom
                 if ((mode & 0x800000) && haveCam) {   // water seen from below: the camera under a flat sheet, inside its outline (g_waterRippleBelow).
                     float lo[3], hi[3]; const float ext = WorldExtent(verts, m.xf, lo, hi);   // Curved sea meshes (Besaid beach: y -834..46, camera
                     const float cx = cam.position.x, cy = cam.position.y, cz = cam.position.z;   // at 38) are never "below"
                     if (hi[1] - lo[1] <= 0.01f * ext && cy < lo[1] && cx > lo[0] && cx < hi[0] && cz > lo[2] && cz < hi[2]) { mode |= 0x200000; waterBelowNow++; }
-                    if (g_waterHull && hi[1] - lo[1] <= 0.01f * ext && cy > hi[1]) {   // --water-hull: sheets at one height share one outline
+                    memcpy(wlo, lo, 12); memcpy(whi, hi, 12);
+                    if (hi[1] - lo[1] <= 0.01f * ext) { if (cy > hi[1]) waterKind = 1; } else if (cy > lo[1]) waterKind = 2;
+                    if ((g_waterHull || g_waterHorizon > 0) && hi[1] - lo[1] <= 0.01f * ext && cy > hi[1]) {   // --water-hull: sheets at one height share one outline
                         bool joined = false;
                         for (WaterBox& b : waterBoxes) if (fabsf(b.y - lo[1]) < 1.0f) { b.y = std::min(b.y, lo[1]); b.lo[0] = std::min(b.lo[0], lo[0]); b.lo[1] = std::min(b.lo[1], lo[2]);
                             b.hi[0] = std::max(b.hi[0], hi[0]); b.hi[1] = std::max(b.hi[1], hi[2]); joined = true; break; }
@@ -2629,14 +2637,26 @@ struct Renderer {
                 if (!mh) { lastSkip++; continue; }
                 transient.push_back(mh);
                 in.mesh = mh; memcpy(in.xf.matrix, m.xf, 48);
+                if (g_waterHorizon > 0 && waterKind == 2) { HullCand s{insts.size(), {}, {}, d.r.seq}; memcpy(s.lo, wlo, 12); memcpy(s.hi, whi, 12); skirtCand.push_back(s); }
+                if (g_waterHorizon > 0 && waterKind == 1 && !flatSea.have && idx.size() >= 3) {   // the sea the ring is replaced by: material, height, uv scale, winding
+                    const float* X = m.xf; auto W = [&](const float* p, int r) { return X[r * 4] * p[0] + X[r * 4 + 1] * p[1] + X[r * 4 + 2] * p[2] + X[r * 4 + 3]; };
+                    float xmin = 1e30f, xmax = -1e30f, umin = 1e30f, umax = -1e30f;
+                    for (const auto& v : verts) { const float wx = W(v.position, 0); xmin = std::min(xmin, wx); xmax = std::max(xmax, wx); umin = std::min(umin, v.texcoord[0]); umax = std::max(umax, v.texcoord[0]); }
+                    float wind = 0;
+                    for (size_t t = 0; t + 2 < idx.size() && fabsf(wind) < 1e-6f; t += 3) { const float* a = verts[idx[t]].position; const float* b = verts[idx[t + 1]].position; const float* c = verts[idx[t + 2]].position;
+                        wind = (W(b, 2) - W(a, 2)) * (W(c, 0) - W(a, 0)) - (W(b, 0) - W(a, 0)) * (W(c, 2) - W(a, 2)); }
+                    flatSea.wind = wind; flatSea.k = xmax > xmin ? (umax - umin) / (xmax - xmin) : 0.1f; flatSea.y = wlo[1];
+                    flatSea.tex = m.tex; flatSea.mode = mode; flatSea.alphaRef = m.alphaRef; flatSea.in = in; flatSea.have = fabsf(wind) >= 1e-6f;
+                }
                 if (g_fxLights > 0 && in.fxBaked && fxEmitLast.on) AddFxEmit(fxEmitLast, m.xf);
                 (m.skinned ? lastSkinned : lastStatic)++; lastTris += idx.size() / 3;
             }
             lastAlpha += m.alphaRef > 0;
             insts.push_back(in);
         }
+        std::vector<char> drop(insts.size(), 0); bool anyDrop = false;   // --water-hull and --water-horizon drop instances; the list is compacted once
         if (!hullCand.empty() && !waterBoxes.empty()) {   // --water-hull: drop the instances wholly under the water, inside its outline
-            std::vector<char> drop(insts.size(), 0); int n = 0, under = 0; uint32_t firstSeq = 0; float coverMax = 0;
+            int n = 0, under = 0; uint32_t firstSeq = 0; float coverMax = 0;
             for (const WaterBox& b : waterBoxes) {   // how much of the outline has scenery under it: a 64 x 64 grid of the boxes' footprints
                 const int G = 64; std::vector<char> cell(G * G, 0); std::vector<size_t> in; const float sx = (b.hi[0] - b.lo[0]) / G, sz = (b.hi[1] - b.lo[1]) / G;
                 if (sx <= 0 || sz <= 0) continue;
@@ -2649,11 +2669,37 @@ struct Renderer {
                 int c = 0; for (char v : cell) c += v; const float cover = c / (float)(G * G); coverMax = std::max(coverMax, cover); under += (int)in.size();
                 if (cover < g_waterHullCover) for (size_t k : in) { const HullCand& h = hullCand[k]; if (!drop[h.i]) { drop[h.i] = 1; if (!n++) firstSeq = h.seq; } }
             }
-            if (n) { size_t w = 0; for (size_t k = 0; k < insts.size(); k++) if (!drop[k]) insts[w++] = insts[k]; insts.resize(w); }
+            anyDrop |= n > 0;
             if (n != hullLogged && nHullLog < 20) { nHullLog++; hullLogged = n; Log("water hull: %d of %d draw(s) wholly under the water left out (first seq %u; %zu water outline(s), covered up to %.2f, open sea under %.2f)",
                 n, under, firstSeq, waterBoxes.size(), coverMax, g_waterHullCover); }
         }
-        hullCand.clear(); waterBoxes.clear();
+        const WaterBox* hb = nullptr; int nSkirt = 0;
+        if (g_waterHorizon > 0 && flatSea.have && !skirtCand.empty()) {   // a non-flat water mesh round the flat sea's outline: the game's horizon ring
+            for (const WaterBox& b : waterBoxes) if (fabsf(b.y - flatSea.y) < 1.0f) hb = &b;
+            if (hb) { const float ex = std::max(hb->hi[0] - hb->lo[0], hb->hi[1] - hb->lo[1]), tol = 0.05f * ex;
+                for (const HullCand& s : skirtCand)
+                    if (s.i < drop.size() && !drop[s.i] && s.lo[1] < hb->y && s.lo[0] <= hb->lo[0] + tol && s.hi[0] >= hb->hi[0] - tol && s.lo[2] <= hb->lo[1] + tol && s.hi[2] >= hb->hi[1] - tol) {
+                        drop[s.i] = 1; nSkirt++; anyDrop = true; } }
+        }
+        if (anyDrop) { size_t w = 0; for (size_t k = 0; k < insts.size(); k++) if (!drop[k]) insts[w++] = insts[k]; insts.resize(w); }
+        if (nSkirt && hb) {   // --water-horizon: the flat sea goes on to the horizon instead, a ring of 8 triangles round its outline
+            const float x0 = hb->lo[0], z0 = hb->lo[1], x1 = hb->hi[0], z1 = hb->hi[1], mx = 0.5f * (x0 + x1), mz = 0.5f * (z0 + z1);
+            const float R = g_waterHorizon * std::max(x1 - x0, z1 - z0), y = flatSea.y;
+            const float P[8][2] = {{x0, z0}, {x1, z0}, {x1, z1}, {x0, z1}, {mx - R, mz - R}, {mx + R, mz - R}, {mx + R, mz + R}, {mx - R, mz + R}};
+            std::vector<remixapi_HardcodedVertex> hv(8); std::vector<uint32_t> hix;
+            for (int k = 0; k < 8; k++) { remixapi_HardcodedVertex& v = hv[k]; v = {}; v.position[0] = P[k][0]; v.position[1] = y; v.position[2] = P[k][1]; v.normal[1] = 1;
+                v.texcoord[0] = P[k][0] * flatSea.k; v.texcoord[1] = P[k][1] * flatSea.k; v.color = 0xFFFFFFFF; }
+            for (uint32_t e = 0; e < 4; e++) { const uint32_t a = e, b = (e + 1) % 4, A = 4 + e, B = 4 + (e + 1) % 4; const uint32_t t[6] = {a, A, B, a, B, b};
+                for (int q = 0; q < 6; q += 3) {   // the winding of the game's sea as the host sends it
+                    const float* p0 = hv[t[q]].position; const float* p1 = hv[t[q + 1]].position; const float* p2 = hv[t[q + 2]].position;
+                    const float ny = (p1[2] - p0[2]) * (p2[0] - p0[0]) - (p1[0] - p0[0]) * (p2[2] - p0[2]);
+                    hix.push_back(t[q]); if ((ny > 0) == (flatSea.wind > 0)) { hix.push_back(t[q + 1]); hix.push_back(t[q + 2]); } else { hix.push_back(t[q + 2]); hix.push_back(t[q + 1]); } } }
+            remixapi_MeshHandle mh = MakeMesh(transientHash++, hv, hix, MaterialFor(flatSea.tex, flatSea.mode, flatSea.alphaRef));
+            if (mh) { transient.push_back(mh); Inst hi = flatSea.in; hi.mesh = mh; const float I[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}; memcpy(hi.xf.matrix, I, 48); insts.push_back(hi); }
+            if (g_waterFloor > 0) { const uint32_t base = (uint32_t)floorV.size(); for (const auto& v : hv) floorV.push_back(v); for (uint32_t k : hix) floorI.push_back(base + k); }
+            if (nHorizonLog < 6) { nHorizonLog++; Log("water horizon: %d ring mesh(es) replaced by the flat sea out to %.0f units (sea at y %.1f, outline %.0f x %.0f)%s", nSkirt, R, y, x1 - x0, z1 - z0, mh ? "" : " FAILED"); }
+        }
+        hullCand.clear(); skirtCand.clear(); waterBoxes.clear(); flatSea.have = false;
         if (!floorV.empty()) {   // --water-floor: below the water and below all scenery built so far
             const float y = std::min(floorTop - g_waterFloor, bmin[1] - 1.0f);
             for (auto& v : floorV) v.position[1] = y;
@@ -3429,6 +3475,7 @@ int main(int argc, char** argv) {
         if (a == "--water-ripple-below" && i + 1 < argc) { g_waterRippleBelow = (float)atof(argv[++i]); continue; }
         if (a == "--water-floor" && i + 1 < argc) { g_waterFloor = (float)atof(argv[++i]); continue; }
         if (a == "--water-hull" && i + 1 < argc) { g_waterHull = atoi(argv[++i]); continue; }
+        if (a == "--water-horizon" && i + 1 < argc) { g_waterHorizon = (float)atof(argv[++i]); continue; }
         if (a == "--water-hull-cover" && i + 1 < argc) { g_waterHullCover = (float)atof(argv[++i]); continue; }
         if (a == "--cam-turn" && i + 1 < argc) { sscanf(argv[++i], "%f,%f,%f", &g_camYaw, &g_camPitch, &g_camFov); continue; }
         if (a == "--conf" && i + 1 < argc) { g_confArgs.push_back(argv[++i]); continue; }

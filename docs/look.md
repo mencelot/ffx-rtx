@@ -108,6 +108,11 @@ real lights on surfaces that respond to light. The painted look stays as the ref
   when less than `--water-hull-cover` (0.2) of the outline has scenery under it: open sea, not a lagoon over its
   bed. Covered shares: salvage deck 0.10 (9 draws, the hull), Besaid beach 0.27 (kept), Besaid lagoon 0.97 (kept).
   The deck's sea then reads 42 far to 40 near instead of 48 with a sharp drop to 37 (the game: 47 to 42).
+- The game fakes the distant sea with a ring of water at the edge of the map: a steep band (Besaid: from 83 under
+  the sea to 5 above it) faded in with vertex alpha towards its top. As real water it was a dark strip along the
+  horizon (the dream on the Besaid pier: 49 against 90 for the sea in front). `--water-horizon k` (10) leaves out a
+  non-flat water mesh that rings the flat sea's outline and carries the flat sea on to k times its size instead,
+  same material, with the dark floor under it. Deck, beaches, lagoon and underwater replays unchanged.
 
 ## Fog and haze
 
