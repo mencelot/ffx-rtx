@@ -293,6 +293,9 @@ static int g_uiKinds = 14;          // --ui-kinds mask: overlay kinds drawn (bit
 static float g_uiDistance = 1.5f;   // --ui-distance d: the overlay is placed on a plane d units in front of the camera
 static int g_uiMode = 1;            // --ui-mode: 0 like effects (emissive constant; Remix drops the texture colour: yellow titles
                                     // turn white), 1 emissive texture = the glyph atlas (overlay COLOR0 is a uniform 1.0)
+static int g_bgCutout = 1;            // --bg-cutout 0|1: pieces of a painted background with see-through texels (the Besaid weaving tent's looms) are
+                                      // alpha tested; drawn solid, their clear parts were black boxes over the room. They are built once in camera
+                                      // space and kept (an alpha-tested quad rebuilt every frame went with heap corruption, see BuildUI)
 static float g_bgMinDist = 600.0f;   // --bg-dist d: a painted background (the prerendered quads of a room drawn in 2D, under its 3D characters: Besaid
                                     // tents, 13 Dec 2026, captures 24602 / 25127 / 34892) is a plane at least d units (10 cm each) from the camera and
                                     // 1.5 x beyond the farthest 3D vertex: behind everything, as in the game, where it is drawn first at the far depth.
@@ -1703,6 +1706,8 @@ struct Renderer {
     int waterBelowNow = 0, waterBelowLogged = 0, nWaterBelowLog = 0;   // water sheets seen from below this frame; the count last logged
     std::vector<remixapi_HardcodedVertex> floorV; std::vector<uint32_t> floorI; float floorTop = 1e30f; int nFloorLog = 0;   // --water-floor
     remixapi_MaterialHandle floorMat = nullptr;
+    struct BgMesh { remixapi_MeshHandle h = nullptr; uint64_t last = 0; }; std::map<uint64_t, BgMesh> bgMeshes; uint64_t bgFrameNo = 0; int nBgCutLog = 0;   // --bg-cutout
+    std::map<uint32_t, TexFile> cutDds; std::map<uint32_t, remixapi_MaterialHandle> bgCutMats;
     struct WaterBox { float y, lo[2], hi[2]; }; std::vector<WaterBox> waterBoxes;   // --water-hull: this frame's flat water seen from above (y, x / z extent)
     struct HullCand { size_t i; float lo[3], hi[3]; uint32_t seq; }; std::vector<HullCand> hullCand; int hullLogged = -1, nHullLog = 0;
     struct FlatSea { bool have = false; float y = 0, k = 0.1f, wind = 1; uint32_t tex = 0; int mode = 0, alphaRef = 0; Inst in{}; } flatSea;   // --water-horizon
@@ -1809,6 +1814,32 @@ struct Renderer {
         tf.path = path; tf.hash = hsh; size_t n = (size_t)dt.w * dt.h;
         Log("water normal map: tex %u (%ux%u fmt %u) -> %ls, mean normal %.3f %.3f %.3f, ripple x %.2f", texId, tit->second.w, tit->second.h, tit->second.fmt, name, mean[0] / n, mean[1] / n, mean[2] / n, ripple);
         return &tf;
+    }
+    const TexFile* CutDdsFor(uint32_t texId) {   // --bg-cutout: the texture's alpha with black colour, or nullptr when no texel is see-through
+        auto it = cutDds.find(texId); if (it != cutDds.end()) return it->second.path.empty() ? nullptr : &it->second;
+        TexFile& tf = cutDds[texId];
+        auto tit = sc.texs.find(texId); if (tit == sc.texs.end()) return nullptr;
+        DecTex dt; if (!DecodeMip(tit->second, 4096, dt)) return nullptr;
+        const size_t n = (size_t)dt.w * dt.h; size_t clear = 0; for (size_t o = 0; o < n; o++) clear += dt.px[o * 4 + 3] < 0.5f;
+        if (!clear) return nullptr;
+        Tex t; t.w = dt.w; t.h = dt.h; t.fmt = 87; t.mips = 1; std::vector<uint8_t> lvl(n * 4, 0);
+        for (size_t o = 0; o < n; o++) lvl[o * 4 + 3] = (uint8_t)lroundf(std::min(1.0f, std::max(0.0f, dt.px[o * 4 + 3])) * 255);
+        t.subs.push_back(Sub{dt.w, dt.h, dt.w * 4, dt.h, (uint32_t)(n * 4)}); t.data = lvl;
+        tf.hash = Fnv(lvl.data(), lvl.size(), 0x637574ULL); wchar_t name[64]; swprintf(name, 64, L"\\tex\\%016llx-cut.dds", (unsigned long long)tf.hash);
+        const std::wstring p = runDir + name; if (WriteDds(p, t)) tf.path = p;
+        Log("painted background: tex %u (%ux%u) has see-through texels (%.0f%%): alpha tested%s", texId, dt.w, dt.h, 100.0 * clear / n, tf.path.empty() ? ", writing FAILED" : "");
+        return tf.path.empty() ? nullptr : &tf;
+    }
+    remixapi_MaterialHandle BgCutMaterial(uint32_t texId, const TexFile* cut) {   // emits the picture, black albedo for its alpha test
+        auto it = bgCutMats.find(texId); if (it != bgCutMats.end()) return it->second;
+        const TexFile* tf = DdsFor(texId);
+        remixapi_MaterialInfoOpaqueEXT op{}; op.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT;
+        op.albedoConstant = {0, 0, 0}; op.opacityConstant = 1; op.roughnessConstant = 1; op.metallicConstant = 0; op.alphaTestType = 6; op.alphaReferenceValue = 128;
+        remixapi_MaterialInfo mi{}; mi.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO; mi.pNext = &op; mi.hash = Fnv(&cut->hash, 8, tf->hash ^ 0x6267637574ULL);
+        mi.albedoTexture = cut->path.c_str(); mi.emissiveTexture = tf->path.empty() ? nullptr : tf->path.c_str(); mi.emissiveIntensity = g_uiIntensity; mi.emissiveColorConstant = {0, 0, 0};
+        mi.spriteSheetRow = 1; mi.spriteSheetCol = 1; mi.spriteSheetFps = 0; mi.filterMode = 1; mi.wrapModeU = 1; mi.wrapModeV = 1;
+        remixapi_MaterialHandle h = nullptr; if (rx.CreateMaterial(&mi, &h) != REMIXAPI_ERROR_CODE_SUCCESS) h = nullptr;
+        return bgCutMats[texId] = h;
     }
     remixapi_MaterialHandle FloorMaterial() {   // --water-floor: dark, rough, no texture
         if (floorMat) return floorMat;
@@ -2788,6 +2819,8 @@ struct Renderer {
         if (!haveCam) OverlayCamera();   // no 3D pass this frame (boot notice, logo)
         const float bgDist = std::max(g_bgMinDist, 1.5f * bgDepth);
         if (background && nBgLog < 20) { nBgLog++; Log("painted background: %zu prerendered quads behind the 3D draws, at %.0f (farthest 3D vertex %.0f)", ui.size(), bgDist, bgDepth); }
+        if (background) { bgFrameNo++;   // --bg-cutout: kept pieces not drawn for 300 painted frames go
+            for (auto it = bgMeshes.begin(); it != bgMeshes.end();) { if (it->second.last + 300 < bgFrameNo) { if (it->second.h) retired.push_back(it->second.h); it = bgMeshes.erase(it); } else ++it; } }
         float th = tanf(cam.fovYInDegrees * 0.5f / 57.29578f), tw = th * cam.aspect;
         const remixapi_Float3D& P = cam.position; const remixapi_Float3D& F = cam.forward; const remixapi_Float3D& U = cam.up; const remixapi_Float3D& R = cam.right;
         int layer = 0;
@@ -2827,6 +2860,26 @@ struct Renderer {
             // no change), so they are opaque emissive quads; the nearest layer wins. No alpha test: the transparent strip
             // would be black on black anyway, and an alpha-tested transient quad rebuilt every frame (opacity micromaps)
             // went with heap corruption in the live host (two runs, 0xC0000374).
+            if (background && kind == 2 && g_bgCutout) {
+                if (const TexFile* cut = CutDdsFor(m.tex)) {   // see-through texels: alpha tested, in camera space, kept from frame to frame
+                    std::vector<remixapi_HardcodedVertex> lv = verts;
+                    for (auto& v : lv) { const float wx = v.position[0] - P.x, wy = v.position[1] - P.y, wz = v.position[2] - P.z;
+                        v.position[0] = wx * R.x + wy * R.y + wz * R.z; v.position[1] = wx * U.x + wy * U.y + wz * U.z; v.position[2] = wx * F.x + wy * F.y + wz * F.z;
+                        v.normal[0] = 0; v.normal[1] = 0; v.normal[2] = -1; }
+                    const uint64_t key = Fnv(lv.data(), lv.size() * sizeof(lv[0]), Fnv(idx.data(), idx.size() * 4, 0xB6C07000ULL + m.tex));
+                    auto bi = bgMeshes.find(key);
+                    if (bi == bgMeshes.end() && bgMeshes.size() >= 48) goto solid;   // a background that moves: as before, drawn solid
+                    if (bi == bgMeshes.end()) { BgMesh b; b.h = MakeMesh(key, lv, idx, BgCutMaterial(m.tex, cut)); bi = bgMeshes.emplace(key, b).first;
+                        if (nBgCutLog < 20) { nBgCutLog++; Log("painted background: see-through piece tex %u kept (%zu kept)%s", m.tex, bgMeshes.size(), b.h ? "" : " FAILED"); } }
+                    bi->second.last = bgFrameNo;
+                    if (bi->second.h) {
+                        Inst in{}; in.mesh = bi->second.h; in.uiKind = kind;
+                        const float CM[12] = {R.x, U.x, F.x, P.x, R.y, U.y, F.y, P.y, R.z, U.z, F.z, P.z}; memcpy(in.xf.matrix, CM, 48);
+                        insts.push_back(in); lastUi++; continue;
+                    }
+                }
+            }
+            solid:
             bool opaque = kind == 2;
             remixapi_MeshHandle mh = opaque ? MakeMesh(transientHash++, verts, idx, MaterialFor(m.tex, 2 | 0x10000, 0))
                                             : MakeFxMesh(transientHash++, verts, idx, m.tex, true);
@@ -2940,6 +2993,8 @@ struct Renderer {
         for (auto& m : mats) if (m.second) rx.DestroyMaterial(m.second);
         if (keeper) rx.DestroyMesh(keeper);
         if (keeperMat) rx.DestroyMaterial(keeperMat);
+        for (auto& b : bgMeshes) if (b.second.h) rx.DestroyMesh(b.second.h); bgMeshes.clear();
+        for (auto& c : bgCutMats) if (c.second) rx.DestroyMaterial(c.second); bgCutMats.clear(); cutDds.clear();
         keeper = nullptr; keeperMat = nullptr; keeperFailed = false;
         transient.clear(); retired.clear(); cache.clear(); mats.clear(); ddsOf.clear(); insts.clear(); haveCam = false;
         for (FxSlot& s : fxSlots) if (s.h) rx.DestroyLight(s.h); fxSlots.clear(); fxLastT = -1; for (auto& h : beamLightH) if (h) { rx.DestroyLight(h); h = nullptr; } if (fillDome) { rx.DestroyLight(fillDome); fillDome = nullptr; } fillDomeTried = false; for (auto h : skyDomes) rx.DestroyLight(h); skyDomes.clear(); skyDomeOf.clear(); domeNow = nullptr; skyBase.clear(); skyLayerIs.clear();
@@ -3475,6 +3530,7 @@ int main(int argc, char** argv) {
         if (a == "--water-ripple-below" && i + 1 < argc) { g_waterRippleBelow = (float)atof(argv[++i]); continue; }
         if (a == "--water-floor" && i + 1 < argc) { g_waterFloor = (float)atof(argv[++i]); continue; }
         if (a == "--water-hull" && i + 1 < argc) { g_waterHull = atoi(argv[++i]); continue; }
+        if (a == "--bg-cutout" && i + 1 < argc) { g_bgCutout = atoi(argv[++i]); continue; }
         if (a == "--water-horizon" && i + 1 < argc) { g_waterHorizon = (float)atof(argv[++i]); continue; }
         if (a == "--water-hull-cover" && i + 1 < argc) { g_waterHullCover = (float)atof(argv[++i]); continue; }
         if (a == "--cam-turn" && i + 1 < argc) { sscanf(argv[++i], "%f,%f,%f", &g_camYaw, &g_camPitch, &g_camFov); continue; }

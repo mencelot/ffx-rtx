@@ -236,6 +236,10 @@ default  (a377bbac, SRC_ALPHA/INV_SRC_ALPHA): the same, straight alpha
   title screen use the same shader and state but are the first draws of a frame with no 3D pass. Measured on all 63
   captures of 13 December (3 rooms, 4 logo and title frames). A character's shadow on the painted floor is a separate
   blended quad (VS 1ec19048, PS b8ba5b3e) that samples the shadow map; it stays in the 2D layer. Not checked live.
+  The first quad or two are the whole room, opaque (BC1). The others are rectangles cut from the same picture for the
+  pieces that stand in front (looms, a chest, a bed mat), BC3 with 20 to 58 percent of their texels clear (alpha under
+  8) and 1 to 5 percent in between. What the clear texels hold varies: black in the weaving tent, a near copy of the
+  room in Wakka's tent. Measured on two rooms.
 - The title screen is a prerendered 2048x2048 quad (`phyreprerenderedshader`) with logo and menu text baked in. Its
   shimmering band is one 2D sprite whose texture changes every frame.
 - The alpha channel of the game's frame is not coverage. Post passes write a constant, and glyph quads overwrite
