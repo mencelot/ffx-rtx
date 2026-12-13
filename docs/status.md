@@ -47,7 +47,9 @@ Most of the game has not been visited.
 - A save sphere's body is still drawn in the 2D layer and shows in front of geometry.
 - Temple interiors are much darker than the game's own picture in the real look, unless effect lights reach them:
   the corridor of the Besaid temple has a mean of 11 against the game's 30 (see Not decided: indoor light). Effect
-  lights now fade instead of switching (the light cycling seen there); built and replayed, not seen live.
+  lights now fade instead of switching (the light cycling seen there). Seen live once, in the first room of the
+  Cloister of Trials: the picture pulses between means of 12 and 16 with the glowing wall glyph, the same with
+  effect lights off, so that pulse is the game's own; the corridor where the switching was worst was not visited.
 
 **Coverage**
 - About 50 of the game's 70 effect shader types are not translated. An untranslated effect stays in the game's 2D
