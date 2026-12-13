@@ -120,6 +120,9 @@ real lights on surfaces that respond to light. The painted look stays as the ref
 - **Effect lights** (`--fx-lights`): clusters of glowing effects near the camera become sphere lights, with a cap,
   so a campfire lights the ground. Off by default; strength calibrated by picture. The real look as chosen uses
   `--fx-lights 2500`.
+  Each light keeps its place from frame to frame and fades: it brightens in about 0.15 s and dims or goes out over
+  `--fx-light-fade` seconds (1). The strongest six are drawn, those already drawn counted 1.5 times, so a pulsing
+  effect does not swap one light for another.
 - **Beam lights** (`--beam-lights`): each long thin additive cone becomes a real spotlight at its narrow end, and
   the game's cone and core shapes are left out. Visible shafts need the haze from `live.conf`. Night scenes only:
   a scene whose sky is not night (`--sun-night`), or that has no sky, keeps the game's own shapes (`--beam-day 1`

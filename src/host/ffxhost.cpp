@@ -180,6 +180,8 @@ static int g_fxUnlit = 1;             // --fx-unlit 0|1 (default 1 since 12 Dec 
 static float g_fxLights = 0.0f;       // --fx-lights k: glowing (baked additive) effects near the camera also light the scene: each cluster of
                                       // them becomes a sphere light of their summed emission x k (campfire, pyreflies). Off by default.
 static float g_fxLightRadius = 1.5f, g_fxLightMaxDist = 300.0f, g_fxLightMaxArea = 600.0f, g_fxLightMerge = 8.0f; static int g_fxLightMax = 6; static float g_fxLightCap = 400.0f;   /* --fx-light-cap L: no effect light brighter than this (luminance of its radiance, 0 = no cap): the fire's summed emission varies 3x between shots and washed out the Yuna close-up */
+static float g_fxLightFade = 1.0f;    // --fx-light-fade s: an effect light dims or goes out over about s seconds and brightens in 0.15 s (0 = at once, as before
+                                      // 13 Dec 2026). The Besaid temple corridor dipped for under half a second about every 4 s (live window grabs)
 static float g_beamLights = 0.0f;     // --beam-lights k: the game's searchlight beams (long thin additive cones) also become real spotlights
                                       // of strength k at their narrow end (Renderer::FxBeam). Off by default.
 static float g_beamCone = 4.0f, g_beamSoft = 0.5f, g_beamRadius = 2.0f, g_beamMinLen = 400.0f, g_beamOffset = 8.0f, g_beamVol = 1.0f; static int g_beamMax = 8;
@@ -1084,8 +1086,14 @@ struct Renderer {
         return true;
     }
     static void Rewind(std::vector<uint32_t>& idx) { for (size_t t = 0; t + 2 < idx.size(); t += 3) std::swap(idx[t + 1], idx[t + 2]); }
-    struct FxEmit { bool on = false; float pos[3] = {}, rgb[3] = {}; float area = 0; };   // a baked effect mesh's emission: centre, summed rgb x area
-    FxEmit fxEmitLast; std::vector<FxEmit> fxEmits; std::vector<remixapi_LightHandle> fxLightH; int nFxLightLog = 0;
+    struct FxEmit { bool on = false; float pos[3] = {}, rgb[3] = {}; float area = 0; uint32_t tex = 0; };   // a baked effect mesh's emission: centre, summed rgb x area
+    FxEmit fxEmitLast; std::vector<FxEmit> fxEmits; int nFxLightLog = 0;
+    // An effect light keeps its place from frame to frame (a slot, matched to this frame's clusters by position) and changes its brightness
+    // smoothly (g_fxLightFade); the lights drawn are the strongest slots, the ones already drawn counted 1.5 x. With a fresh choice of
+    // the strongest clusters every frame, the pulsing wall glyphs of the Besaid temple switched walls of light on and off every few
+    // seconds (captures 61067 / 61157 / 61247, 3 s apart: corridor means 11 / 31 / 13).
+    struct FxSlot { uint32_t id = 0; float pos[3] = {}, rad[3] = {}, target[3] = {}; float w = 0, wTarget = 0; bool matched = false, drawn = false; uint32_t tex = 0; remixapi_LightHandle h = nullptr; };
+    std::vector<FxSlot> fxSlots; uint32_t fxSlotNext = 0; double fxLastT = -1; int nFxSlotLog = 0;
     void AddFxEmit(const FxEmit& e, const float* xf) {   // xf: 3 x 4 rows, local -> world
         FxEmit w = e; for (int r = 0; r < 3; r++) w.pos[r] = xf[r * 4] * e.pos[0] + xf[r * 4 + 1] * e.pos[1] + xf[r * 4 + 2] * e.pos[2] + xf[r * 4 + 3];
         const float det = xf[0] * (xf[5] * xf[10] - xf[6] * xf[9]) - xf[1] * (xf[4] * xf[10] - xf[6] * xf[8]) + xf[2] * (xf[4] * xf[9] - xf[5] * xf[8]);
@@ -2095,7 +2103,7 @@ struct Renderer {
                         if (j < N - i - 1) piece(gi(i + 1, j), gi(i + 1, j + 1), gi(i, j + 1));
                     }
                 }
-                if (emW > 0) { fxEmitLast.on = true; fxEmitLast.area = emArea; for (int r = 0; r < 3; r++) { fxEmitLast.pos[r] = emPos[r] / emW; fxEmitLast.rgb[r] = emRgb[r]; } }
+                if (emW > 0) { fxEmitLast.on = true; fxEmitLast.area = emArea; fxEmitLast.tex = texId; for (int r = 0; r < 3; r++) { fxEmitLast.pos[r] = emPos[r] / emW; fxEmitLast.rgb[r] = emRgb[r]; } }
                 if (nFxSurfLog++ < 60) Log("fx bake: tex %u, %zu triangles (%zu degenerate) -> %zu pieces, max %.2f -> level %u (%.2f), %zu surfaces%s", texId, nt,
                                            ndegen, npiece, emax, L, BakeLevel(L), groups.size(), dt ? "" : " (no texture)");
             }
@@ -2217,10 +2225,14 @@ struct Renderer {
         for (auto& v : verts) v.color = (v.color & 0x00FFFFFFu) | (uint32_t)lroundf((v.color >> 24) * k) << 24;
         if (g_fxHdr.size() == verts.size() * 4) for (size_t i = 3; i < g_fxHdr.size(); i += 4) g_fxHdr[i] *= k;
     }
-    void DrawFxLights(bool hidden) {   // see g_fxLights. Handles are the hashes: creating a slot's light again updates it.
-        size_t used = 0;
-        if (g_fxLights > 0 && haveCam && !hidden && !fxEmits.empty()) {
-            struct Cl { float pos[3], rgb[3], w; }; std::vector<Cl> cl;
+    void DrawFxLights(bool hidden) {   // see g_fxLights and FxSlot
+        const double now = Now(); const float dt = fxLastT < 0 ? 0.0f : (float)std::min(0.25, std::max(0.0, now - fxLastT)); fxLastT = now;
+        auto lumOf = [](const float* c) { return 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2]; };
+        auto undraw = [&](FxSlot& s) { if (s.h) { rx.DestroyLight(s.h); s.h = nullptr; } s.drawn = false; };
+        if (g_fxLights <= 0) { for (FxSlot& s : fxSlots) undraw(s); fxSlots.clear(); }
+        else if (!haveCam || hidden) { for (FxSlot& s : fxSlots) undraw(s); }   // the slots wait for the next frame that shows the scene
+        else {
+            struct Cl { float pos[3], rgb[3], w; uint32_t tex[3]; int nt; }; std::vector<Cl> cl;
             for (const FxEmit& e : fxEmits) {
                 const float dx = e.pos[0] - cam.position.x, dy = e.pos[1] - cam.position.y, dz = e.pos[2] - cam.position.z;
                 if (dx * dx + dy * dy + dz * dz > g_fxLightMaxDist * g_fxLightMaxDist || e.area > g_fxLightMaxArea) continue;
@@ -2229,22 +2241,48 @@ struct Renderer {
                 for (Cl& c : cl) { float q = 0; for (int r = 0; r < 3; r++) { const float t = c.pos[r] / c.w - e.pos[r]; q += t * t; } if (q < g_fxLightMerge * g_fxLightMerge) { best = &c; break; } }
                 if (!best) { cl.push_back(Cl{}); best = &cl.back(); }
                 for (int r = 0; r < 3; r++) { best->pos[r] += e.pos[r] * w; best->rgb[r] += e.rgb[r]; } best->w += w;
+                if (best->nt < 3 && std::find(best->tex, best->tex + best->nt, e.tex) == best->tex + best->nt) best->tex[best->nt++] = e.tex;
             }
-            if (cl.size() > (size_t)g_fxLightMax) std::sort(cl.begin(), cl.end(), [](const Cl& a, const Cl& b) { return a.w > b.w; });
-            if (fxLightH.size() < (size_t)g_fxLightMax) fxLightH.resize(g_fxLightMax, nullptr);
-            for (size_t i = 0; i < cl.size() && used < (size_t)g_fxLightMax; i++) {
-                const Cl& c = cl[i]; const float r = g_fxLightRadius, k = g_fxLights * g_lightScale / (4.0f * 3.14159265f * r * r);
-                remixapi_LightInfoSphereEXT sl{}; sl.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_SPHERE_EXT; sl.position = {c.pos[0] / c.w, c.pos[1] / c.w, c.pos[2] / c.w};
+            std::sort(cl.begin(), cl.end(), [](const Cl& a, const Cl& b) { return a.w > b.w; });   // the strongest claim the nearest slot first
+            const float r = g_fxLightRadius, k = g_fxLights * g_lightScale / (4.0f * 3.14159265f * r * r), m2 = 4.0f * g_fxLightMerge * g_fxLightMerge;
+            for (FxSlot& s : fxSlots) { s.matched = false; s.wTarget = 0; for (float& v : s.target) v = 0; }
+            const size_t nOld = fxSlots.size();
+            for (const Cl& c : cl) {
+                const float p[3] = {c.pos[0] / c.w, c.pos[1] / c.w, c.pos[2] / c.w}; float rad[3] = {c.rgb[0] * k, c.rgb[1] * k, c.rgb[2] * k};
+                const float lum = lumOf(rad); if (g_fxLightCap > 0 && lum > g_fxLightCap) for (float& v : rad) v *= g_fxLightCap / lum;   // --fx-light-cap
+                size_t bi = SIZE_MAX; float bq = m2;   // a slot follows its cluster up to two merge radii a frame
+                for (size_t i = 0; i < nOld; i++) if (!fxSlots[i].matched) { float q = 0; for (int a = 0; a < 3; a++) q += (fxSlots[i].pos[a] - p[a]) * (fxSlots[i].pos[a] - p[a]); if (q < bq) { bq = q; bi = i; } }
+                if (bi == SIZE_MAX) { FxSlot n; n.id = fxSlotNext++; n.w = c.w; n.tex = c.tex[0]; if (dt == 0 || g_fxLightFade <= 0) memcpy(n.rad, rad, sizeof(rad)); fxSlots.push_back(n); bi = fxSlots.size() - 1;
+                    if (nFxSlotLog < 40) { nFxSlotLog++; Log("fx light slot %u: new at %.1f %.1f %.1f, radiance %.1f %.1f %.1f (tex %u %u %u)", n.id, p[0], p[1], p[2], rad[0], rad[1], rad[2], c.tex[0], c.nt > 1 ? c.tex[1] : 0, c.nt > 2 ? c.tex[2] : 0); } }
+                FxSlot& s = fxSlots[bi]; s.matched = true; memcpy(s.pos, p, sizeof(p)); memcpy(s.target, rad, sizeof(rad)); s.wTarget = c.w;
+            }
+            for (FxSlot& s : fxSlots) {   // brighter: in about 0.15 s; darker or gone: over g_fxLightFade
+                const bool up = lumOf(s.target) > lumOf(s.rad); const float tau = g_fxLightFade <= 0 ? 0.0f : up ? std::min(0.15f, g_fxLightFade) : g_fxLightFade;
+                const float a = tau <= 0 ? 1.0f : 1.0f - expf(-dt / tau);
+                for (int i = 0; i < 3; i++) s.rad[i] += (s.target[i] - s.rad[i]) * a;
+                s.w = (s.wTarget >= s.w || tau <= 0) ? s.wTarget : s.w + (s.wTarget - s.w) * (1.0f - expf(-dt / g_fxLightFade));
+            }
+            const float gone = 1e-3f * (g_fxLightCap > 0 ? g_fxLightCap : 400.0f);
+            for (size_t i = 0; i < fxSlots.size();) {
+                if (!fxSlots[i].matched && lumOf(fxSlots[i].rad) < gone) { if (nFxSlotLog < 40) { nFxSlotLog++; Log("fx light slot %u: gone", fxSlots[i].id); } undraw(fxSlots[i]); fxSlots.erase(fxSlots.begin() + i); }
+                else i++;
+            }
+            std::vector<size_t> order(fxSlots.size()); for (size_t i = 0; i < order.size(); i++) order[i] = i;
+            std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return fxSlots[a].w * (fxSlots[a].drawn ? 1.5f : 1.0f) > fxSlots[b].w * (fxSlots[b].drawn ? 1.5f : 1.0f); });
+            size_t used = 0;
+            for (size_t oi = 0; oi < order.size(); oi++) {
+                FxSlot& s = fxSlots[order[oi]];
+                if (used >= (size_t)std::max(0, g_fxLightMax) || !(lumOf(s.rad) > gone)) { undraw(s); continue; }
+                remixapi_LightInfoSphereEXT sl{}; sl.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_SPHERE_EXT; sl.position = {s.pos[0], s.pos[1], s.pos[2]};
                 sl.radius = r; sl.shaping_hasvalue = 0; sl.volumetricRadianceScale = 1;
-                remixapi_LightInfo li{}; li.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO; li.hash = 0xF1A3E0000ULL + used; li.pNext = &sl;
-                li.radiance = {c.rgb[0] * k, c.rgb[1] * k, c.rgb[2] * k}; { const float lum = 0.2126f * li.radiance.x + 0.7152f * li.radiance.y + 0.0722f * li.radiance.z; if (g_fxLightCap > 0 && lum > g_fxLightCap) { const float s = g_fxLightCap / lum; li.radiance.x *= s; li.radiance.y *= s; li.radiance.z *= s; } }
+                remixapi_LightInfo li{}; li.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO; li.hash = 0xF1A3E00000000000ULL + s.id; li.pNext = &sl;
+                li.radiance = {s.rad[0], s.rad[1], s.rad[2]};
                 remixapi_LightHandle h = nullptr;
-                if (rx.CreateLight(&li, &h) != REMIXAPI_ERROR_CODE_SUCCESS || !h) continue;
-                rx.DrawLightInstance(h); fxLightH[used++] = h;
-                if (nFxLightLog < 16) { nFxLightLog++; Log("fx light %zu of %zu clusters (%zu effects): at %.1f %.1f %.1f, radiance %.3f %.3f %.3f", used, cl.size(), fxEmits.size(), sl.position.x, sl.position.y, sl.position.z, li.radiance.x, li.radiance.y, li.radiance.z); }
+                if (rx.CreateLight(&li, &h) != REMIXAPI_ERROR_CODE_SUCCESS || !h) { undraw(s); continue; }
+                rx.DrawLightInstance(h); s.h = h; s.drawn = true; used++;
+                if (nFxLightLog < 16) { nFxLightLog++; Log("fx light %zu of %zu slots (%zu clusters, %zu effects): slot %u at %.1f %.1f %.1f, radiance %.3f %.3f %.3f (tex %u)", used, fxSlots.size(), cl.size(), fxEmits.size(), s.id, sl.position.x, sl.position.y, sl.position.z, li.radiance.x, li.radiance.y, li.radiance.z, s.tex); }
             }
         }
-        for (size_t i = used; i < fxLightH.size(); i++) if (fxLightH[i]) { rx.DestroyLight(fxLightH[i]); fxLightH[i] = nullptr; }
         size_t usedB = 0;
         if (BeamsOn() && haveCam && !hidden && !fxBeams.empty()) {
             std::vector<FxBeam> keep;   // one light per lamp: the game draws a long faint cone and a short bright core along the same line
@@ -2721,7 +2759,7 @@ struct Renderer {
         if (keeperMat) rx.DestroyMaterial(keeperMat);
         keeper = nullptr; keeperMat = nullptr; keeperFailed = false;
         transient.clear(); retired.clear(); cache.clear(); mats.clear(); ddsOf.clear(); insts.clear(); haveCam = false;
-        for (auto& h : fxLightH) if (h) { rx.DestroyLight(h); h = nullptr; } for (auto& h : beamLightH) if (h) { rx.DestroyLight(h); h = nullptr; } if (fillDome) { rx.DestroyLight(fillDome); fillDome = nullptr; } fillDomeTried = false; for (auto h : skyDomes) rx.DestroyLight(h); skyDomes.clear(); skyDomeOf.clear(); domeNow = nullptr; skyBase.clear(); skyLayerIs.clear();
+        for (FxSlot& s : fxSlots) if (s.h) rx.DestroyLight(s.h); fxSlots.clear(); fxLastT = -1; for (auto& h : beamLightH) if (h) { rx.DestroyLight(h); h = nullptr; } if (fillDome) { rx.DestroyLight(fillDome); fillDome = nullptr; } fillDomeTried = false; for (auto h : skyDomes) rx.DestroyLight(h); skyDomes.clear(); skyDomeOf.clear(); domeNow = nullptr; skyBase.clear(); skyLayerIs.clear();
     }
 };
 
@@ -3034,7 +3072,7 @@ struct LiveConf {
     void Set(const std::string& k, const std::string& v, int& n) {
         static const struct { const char* name; float* v; } tab[] = {
             {"beam-lights", &g_beamLights}, {"beam-cone", &g_beamCone}, {"beam-soft", &g_beamSoft}, {"beam-radius", &g_beamRadius}, {"beam-vol", &g_beamVol}, {"beam-keep-cones", &g_beamKeepCones}, {"beam-day", &g_beamDay}, {"sun-fit", &g_sunFit}, {"sun-fit-warm", &g_sunFitWarm}, {"sun-night", &g_sunNight}, {"sun-vol", &g_sunVol},
-            {"fx-lights", &g_fxLights}, {"fx-light-cap", &g_fxLightCap}, {"fx-light-radius", &g_fxLightRadius} };   // fx-lights from 0: only for effects made afterwards
+            {"fx-lights", &g_fxLights}, {"fx-light-cap", &g_fxLightCap}, {"fx-light-radius", &g_fxLightRadius}, {"fx-light-fade", &g_fxLightFade} };   // fx-lights from 0: only for effects made afterwards
         if (k.rfind("rtx.", 0) == 0) { if (rx.SetConfigVariable) { rx.SetConfigVariable(k.c_str(), v.c_str()); n++; } }
         else if (k.rfind("host.", 0) == 0) { for (auto& e : tab) if (k.substr(5) == e.name) { *e.v = (float)atof(v.c_str()); n++; } }
     }
@@ -3225,6 +3263,7 @@ int main(int argc, char** argv) {
         if (a == "--fx-light-dist" && i + 1 < argc) { g_fxLightMaxDist = (float)atof(argv[++i]); continue; }
         if (a == "--fx-light-area" && i + 1 < argc) { g_fxLightMaxArea = (float)atof(argv[++i]); continue; }
         if (a == "--fx-light-merge" && i + 1 < argc) { g_fxLightMerge = (float)atof(argv[++i]); continue; }
+        if (a == "--fx-light-fade" && i + 1 < argc) { g_fxLightFade = (float)atof(argv[++i]); continue; }
         if (a == "--fx-light-max" && i + 1 < argc) { g_fxLightMax = atoi(argv[++i]); continue; } if (a == "--fx-light-cap" && i + 1 < argc) { g_fxLightCap = (float)atof(argv[++i]); continue; }
         if (a == "--capture" && i + 1 < argc) capPath = argv[++i];
         else if (a == "--live") live = true;
