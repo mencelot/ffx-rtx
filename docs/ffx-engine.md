@@ -203,9 +203,13 @@ Effect vertex shaders pass `2 * COLOR0`. The two most common pixel programs:
 ```
 additive (dcd859b2, ONE/ONE):                 a = tex.a * c.a;  rgb = min(tex.rgb * c.rgb, 1) * a
 default  (a7f564f9, ONE/INV_SRC_ALPHA):       rgb = min(tex * c, 1) * a       (premultiplied)
+additive (b08d6ba0, SRC_ALPHA/ONE):           a = tex.a * c.a;  rgb = tex.rgb * c.rgb (no clamp); the blend multiplies by a
 default  (a377bbac, SRC_ALPHA/INV_SRC_ALPHA): the same, straight alpha
 ```
 
+- b08d6ba0 has a soft-particle fade (depth buffer in t0) and a near fade (cb0[2].w, cb0[3].x); in the Besaid
+  bonfire capture both are off (the constants are zero). A fire is a few hundred additive draws: flame sheets
+  (16 frames of a 512 x 256 texture), white smoke sheets with faint alpha, glow rings, and one large glow quad.
 - The game adds in display space into an 8-bit target. Stacked sprites clip: the intro's sunset glow is ten stacked
   red-orange sprites that sum to (3.2, 1.45, 0.03) and clip to yellow. A faint layer over a dim background is worth
   far more light than its value alone suggests.

@@ -130,6 +130,18 @@ real lights on surfaces that respond to light. The painted look stays as the ref
   layers stacked in the same place are summed and clipped as the game's 8-bit target would, and the result is
   converted to linear light for the background level behind it. This is what makes stacked glow sprites come out as
   the game shows them.
+- **Fire** (13 December): the game adds all its flame, smoke and glow sprites in display space, where a bonfire's
+  hundred sprites clip to yellow-white. The bake converted each draw on its own, so the layers never reached that
+  level and kept their red: an orange haze. `--fx-stack 1` sums every baked additive layer of the frame on a small
+  screen buffer (`--fx-stack-w`, 160) and converts each layer by its share of that total. A layer covering more than
+  `--fx-stack-max-share` (0.25) of the screen keeps its own sum: the bonfire's glow quad sits in front of the logs and
+  read the flames hidden behind them (the buffer has no depth). Near draws bake up to `--fx-bake-near-tris` (128;
+  the bonfire's flames are 80 to 96 triangles, 64 left them one flat colour) and the near background is 0
+  (`--fx-bake-bg-near`, was 0.15, which lifted faint smoke over a dark temple into pale mist). PS b08d6ba0
+  (SRC_ALPHA/ONE) is baked like 3ebaabd4. Fire region means, game formula / before / now: bonfire 144 98 42 /
+  58 37 25 / 131 83 38, temple brazier 153 91 39 / pale mist / 138 81 29. The intro frames against the game's
+  pictures: 1000 17.24 -> 17.27, 1350 26.67 -> 27.91, 1820 20.87 -> 21.21 (brighter flames drive a brighter
+  effect light; at --fx-lights 600 the campfire frame 1280 goes from 25.7 to 22.7). The sum costs 4 to 9 ms a frame.
 - The bake runs every frame for animated effects and is the host's main CPU cost in effect-heavy scenes. It is
   spread over the CPU cores.
 - Effect materials take no light (`--fx-unlit 1`). Otherwise strong real lights show every sprite as a square.

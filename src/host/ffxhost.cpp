@@ -92,7 +92,10 @@ static float g_fxBakeNudge = 0.004f; // --fx-bake-nudge x (0 = as before 13 Dec 
                                      // twice (six times at a fan's hub): seams along every edge of the lightning sheets, bright or dark with the background.
                                      // Only for meshes that are not piles of indexed quads (fewer than a quarter of the triangles share two indices with
                                      // the next one): the intro's sun halo and glitter sheets were tuned with the old count and keep it.
-static float g_fxBakeBgNear = 0.15f; // --fx-bake-bg-near B: background for effects nearer than --fx-bake-far units to the camera
+static float g_fxBakeBgNear = 0.0f;  // --fx-bake-bg-near B: background for effects nearer than --fx-bake-far units to the camera (0.15 before 13 Dec 2026:
+                                     // with the frame's layers summed (--fx-stack) the flames reach the game's level by themselves, and over a dark temple
+                                     // or a night village 0.15 lifted the faint smoke sprites into a pale mist: brazier 153 91 39 in the game's formula,
+                                     // 168 105 41 at 0.05, 160 94 31 at 0)
 static float g_fxBakeFar = 500.0f;   // (the campfire smoke 351 sits over dark rock, B ~0.15; the sunset halo at ~1800 over the sky)
 static int g_fxProbeL = -1, g_fxProbeA = 64; static float g_fxProbeD = 60.0f; static int g_fxProbeFlip = 0; static uint32_t g_fxProbeCol[3] = {0, 0, 0};
 static float g_fxBakeAlphaMax = 0.25f;   // --fx-bake-alpha-max a: Remix emits (texture.a x vertex.a)^2 x intensity and lets
@@ -113,6 +116,15 @@ struct Pow22Lut {
     float operator()(float x) const { if (!(x > 0)) return 0; if (x >= 1) return 1; const float f = x * 4096.0f; const int i = (int)f; return v[i] + (v[i + 1] - v[i]) * (f - i); }
 };
 static const Pow22Lut g_pow22;
+static int g_fxStack = 1;             // --fx-stack 0|1: the bake's stack sum takes every baked additive layer of the frame at the point (a screen
+                                      // buffer, --fx-stack-w wide), not this draw's alone. The game adds them all in display space and they clip to
+                                      // yellow-white; converted one draw at a time, a bonfire of a hundred sprites came out a faint red haze
+static int g_fxStackW = 160;
+static float g_fxStackMaxShare = 0.25f;   // --fx-stack-max-share s: a layer covering more of the screen than this keeps its own stack (the bonfire's
+                                          // glow quad, 57 percent of the screen in front of the logs, read the flames hidden behind them and went yellow-green)
+static int g_fxBakeNearTris = 128;   // --fx-bake-near-tris n: near additive effects are baked up to n triangles (64 before 13 Dec 2026: the bonfire's
+                                     // 80 to 96 triangle flame draws kept one flat colour each, an orange haze; 256 also baked the intro's 176 to 192
+                                     // triangle haze at 1350 / 1820 and moved them away from the game's pictures)
 static bool g_fxBakeScreen = true;   // --fx-bake-uv-stack: old stack sum (same uv, nearby). Default: the layers of a draw that
                                      // cover the point on the camera's view plane, each with its own texel (concentric halos)
 static int g_fxBakeTris = 64;
@@ -1283,12 +1295,86 @@ struct Renderer {
         return h == 0x58d98ca38ce44ecdULL || h == 0x71e7c5c23b787397ULL || h == 0x371bfa6afaac267eULL || h == 0x0be5180ec39fc11eULL || h == 0x8e73dd86edcf919cULL;
     }
     bool fxBakeNext = false;           // set by BuildFrame for the effect draw MakeFxMesh builds next
-    bool fxBakeNearLimit = false;      // ... and it bakes only if far (more triangles than --fx-bake-tris)
+    bool fxBakeNearLimit = false;      // ... and it bakes only if far (more triangles than --fx-bake-near-tris)
+    bool fxBakeFarLimit = false;       // ... and it bakes only if near (more triangles than the far limits)
     bool fxBakeSheet = false;          // ... and it is a vfxdefault sheet (--fx-bake-sheet-texels)
     double bakeMs = 0; size_t bakeVerts = 0;   // this frame's effect bake: time, grid vertices
     float fxBakeBgNext = -1;           // its background (display value) for the bake; < 0: g_fxBakeBg
     float fxBakeBgSky = -1;            // night scene: the sky's display level, the background of far effects (g_fxBakeBgNight); kept while the scene lasts
     float fxXfNext[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};   // the next effect mesh's world transform (view-plane stack sum)
+    // --fx-stack: the frame's baked additive layers summed on a screen buffer as the game adds them (display values, unclipped)
+    std::vector<float> fxStack; int fxStackW = 0, fxStackH = 0; bool fxStackDone = false; float fxStackKx = 1, fxStackKy = 1; int nFxStackLog = 0;
+    static int FxBakeKind(uint64_t ph, uint32_t src, uint32_t dst) {   // 1: baked additive, 2: vfxdefault glitter sheet, 0: not baked
+        const bool add = ((ph == 0xdcd859b2e33c28a2ULL || ph == 0x5041113418efdc4aULL || ph == 0x2bf8874965d39ec7ULL) && src == 2 && dst == 2) ||
+                         (ph == 0x2bf8874965d39ec7ULL && src == 2 && dst == 6) ||   // premultiplied (the save sphere's body): baked and drawn additive, the texture gives its colour
+                         (ph == 0x3ebaabd4be0633b4ULL && src == 5 && dst == 2) ||
+                         (ph == 0xb08d6ba085560253ULL && src == 5 && dst == 2) ||   // rgb = t.rgb 2c.rgb, a = t.a 2c.a (no clamp), SRC_ALPHA/ONE: the bonfire's flames
+                         (ph == 0xdc8d087b034b49f9ULL && src == 5 && dst == 2);     // tex 2c a: the bake's layer without the clamp
+        if (add) return 1;
+        return ph == 0xa7f564f9729de741ULL && src == 2 && dst == 6 ? 2 : 0;
+    }
+    bool FxStackAt(const float* w, float S[3]) const {
+        if (fxStackW <= 0) return false;
+        const float d[3] = {w[0] - cam.position.x, w[1] - cam.position.y, w[2] - cam.position.z};
+        const float z = d[0] * cam.forward.x + d[1] * cam.forward.y + d[2] * cam.forward.z; if (!(z > 1e-3f)) return false;
+        const float x = (d[0] * cam.right.x + d[1] * cam.right.y + d[2] * cam.right.z) / z, y = (d[0] * cam.up.x + d[1] * cam.up.y + d[2] * cam.up.z) / z;
+        const float fx = (x * fxStackKx * 0.5f + 0.5f) * fxStackW, fy = (0.5f - y * fxStackKy * 0.5f) * fxStackH;
+        if (!(fx >= 0) || !(fy >= 0) || fx >= fxStackW || fy >= fxStackH) return false;
+        const float* s = &fxStack[((size_t)fy * fxStackW + (size_t)fx) * 3]; S[0] = s[0]; S[1] = s[1]; S[2] = s[2]; return true;
+    }
+    void BuildFxStack(const std::vector<Draw>& draws) {
+        fxStackDone = true; fxStackW = 0;
+        if (!g_fxStack || !haveCam) return;
+        const double t0 = Now();
+        const float ty = tanf(cam.fovYInDegrees * 0.5f / 57.29578f), tx = ty * cam.aspect; if (!(ty > 1e-4f) || !(tx > 1e-4f)) return;
+        const int W = std::max(16, g_fxStackW), H = std::max(9, (int)lroundf(W / std::max(0.25f, cam.aspect)));
+        fxStack.assign((size_t)W * H * 3, 0.0f); fxStackKx = 1 / tx; fxStackKy = 1 / ty;
+        std::vector<remixapi_HardcodedVertex> verts; std::vector<uint32_t> idx; int nd = 0;
+        for (const Draw& d : draws) {
+            if (!g_hideSeq.empty() && g_hideSeq.count(d.r.seq)) continue;
+            if (sc.IsMain3D(d) || sc.UiKind(d) || !sc.IsEffect(d) || !FxBakeKind(PsHash(d), d.r.srcBlend, d.r.destBlend)) continue;
+            DrawMeta m; GetMeta(sc, d, m, true);
+            if (BuildVerts(sc, d, m, verts, idx) || g_fxHdr.size() != verts.size() * 4) continue;
+            FxAlphaFix(d, verts);
+            const DecTex* dt = DecFor(m.tex); const float* X = m.xf;
+            std::vector<float> P(verts.size() * 3); std::vector<uint8_t> ok(verts.size(), 0);   // buffer x, y and 1 / z
+            for (size_t i = 0; i < verts.size(); i++) {
+                const float* p = verts[i].position; float w[3];
+                for (int r = 0; r < 3; r++) w[r] = X[r * 4] * p[0] + X[r * 4 + 1] * p[1] + X[r * 4 + 2] * p[2] + X[r * 4 + 3] - (r == 0 ? cam.position.x : r == 1 ? cam.position.y : cam.position.z);
+                const float z = w[0] * cam.forward.x + w[1] * cam.forward.y + w[2] * cam.forward.z; if (!(z > 1e-3f)) continue;
+                const float x = (w[0] * cam.right.x + w[1] * cam.right.y + w[2] * cam.right.z) / z, y = (w[0] * cam.up.x + w[1] * cam.up.y + w[2] * cam.up.z) / z;
+                P[i * 3] = (x * fxStackKx * 0.5f + 0.5f) * W; P[i * 3 + 1] = (0.5f - y * fxStackKy * 0.5f) * H; P[i * 3 + 2] = 1 / z; ok[i] = std::isfinite(P[i * 3]) && std::isfinite(P[i * 3 + 1]);
+            }
+            for (size_t t = 0; t + 2 < idx.size(); t += 3) {
+                const uint32_t I[3] = {idx[t], idx[t + 1], idx[t + 2]};
+                if (I[0] >= verts.size() || I[1] >= verts.size() || I[2] >= verts.size() || !ok[I[0]] || !ok[I[1]] || !ok[I[2]]) continue;
+                const float *A = &P[I[0] * 3], *B = &P[I[1] * 3], *C = &P[I[2] * 3];
+                const float area = (B[0] - A[0]) * (C[1] - A[1]) - (C[0] - A[0]) * (B[1] - A[1]); if (fabsf(area) < 1e-9f) continue;
+                const int x0 = std::max(0, (int)floorf(std::min(A[0], std::min(B[0], C[0])))), x1 = std::min(W - 1, (int)ceilf(std::max(A[0], std::max(B[0], C[0]))));
+                const int y0 = std::max(0, (int)floorf(std::min(A[1], std::min(B[1], C[1])))), y1 = std::min(H - 1, (int)ceilf(std::max(A[1], std::max(B[1], C[1]))));
+                for (int py = y0; py <= y1; py++) for (int px = x0; px <= x1; px++) {
+                    const float sx = px + 0.5f, sy = py + 0.5f;
+                    const float b0 = ((B[0] - sx) * (C[1] - sy) - (C[0] - sx) * (B[1] - sy)) / area, b1 = ((C[0] - sx) * (A[1] - sy) - (A[0] - sx) * (C[1] - sy)) / area, b2 = 1 - b0 - b1;
+                    if (b0 < 0 || b1 < 0 || b2 < 0) continue;
+                    const float q0 = b0 * A[2], q1 = b1 * B[2], q2 = b2 * C[2], qs = q0 + q1 + q2; if (!(qs > 0)) continue;
+                    const float w0 = q0 / qs, w1 = q1 / qs, w2 = q2 / qs;
+                    const float u = w0 * verts[I[0]].texcoord[0] + w1 * verts[I[1]].texcoord[0] + w2 * verts[I[2]].texcoord[0];
+                    const float v = w0 * verts[I[0]].texcoord[1] + w1 * verts[I[1]].texcoord[1] + w2 * verts[I[2]].texcoord[1];
+                    float c[4], tx4[4] = {1, 1, 1, 1};
+                    for (int k = 0; k < 4; k++) c[k] = 2.0f * (w0 * g_fxHdr[I[0] * 4 + k] + w1 * g_fxHdr[I[1] * 4 + k] + w2 * g_fxHdr[I[2] * 4 + k]);
+                    if (dt && std::isfinite(u) && std::isfinite(v)) SampleTex(*dt, u, v, tx4);
+                    const float a = std::max(0.0f, tx4[3] * c[3]); if (!(a > 0)) continue;
+                    float* s = &fxStack[((size_t)py * W + px) * 3];
+                    for (int k = 0; k < 3; k++) s[k] += std::min(std::max(0.0f, tx4[k] * c[k]), 1.0f) * a;
+                }
+            }
+            nd++;
+        }
+        fxStackW = W; fxStackH = H;
+        if (nFxStackLog < 8 && nd) { nFxStackLog++; float mx[3] = {0, 0, 0}; for (size_t o = 0; o < fxStack.size(); o++) mx[o % 3] = std::max(mx[o % 3], fxStack[o]);
+            Log("fx stack: %d baked additive draws on %d x %d, highest sum %.2f %.2f %.2f, %.1f ms; fog %s %.2f %.2f %.2f, effect background %.3f, night sky %.3f", nd, W, H, mx[0], mx[1], mx[2], (Now() - t0) * 1000.0,
+                fog.have ? "yes" : "no", fog.color[0], fog.color[1], fog.color[2], FxBg(), fxBakeBgSky); }
+    }
     void FxBackground(const std::vector<remixapi_HardcodedVertex>& verts, const float* xf) {   // near the camera: dark scenery
         memcpy(fxXfNext, xf, sizeof(fxXfNext));
         fxBakeBgNext = -1; if (!haveCam || verts.empty() || g_fxBakeBg < 0) return;
@@ -1986,9 +2072,9 @@ struct Renderer {
             for (int j = 0; j < 3; j++) q = (q << 4) | (uint32_t)lroundf(std::max(0.0f, x2c[j]) / mx * 15.0f);
             return q | b << 12;
         };
-        const bool bake = !ui && fxBakeNext && g_fxBakeN > 0 && g_fxHdr.size() == verts.size() * 4 && !(fxBakeNearLimit && fxBakeBgNext >= 0);
+        const bool bake = !ui && fxBakeNext && g_fxBakeN > 0 && g_fxHdr.size() == verts.size() * 4 && !(fxBakeNearLimit && fxBakeBgNext >= 0) && !(fxBakeFarLimit && fxBakeBgNext < 0);
         const bool sheetBake = fxBakeSheet; fxLastBaked = false;
-        fxBakeNext = false; fxBakeNearLimit = false; fxBakeSheet = false;
+        fxBakeNext = false; fxBakeNearLimit = false; fxBakeFarLimit = false; fxBakeSheet = false;
         const double tBake = bake ? Now() : 0;
         if (bake) {   // the game per grid vertex (VS: o1 = 2 COLOR0; PS dcd859b2: rgb = min(t.rgb o1.rgb, 1) a, a = t.a o1.a; ONE/ONE)
             const DecTex* dt = DecFor(texId);
@@ -2028,6 +2114,9 @@ struct Renderer {
                 if (t2 + 1 < nt) { int sh = 0; for (int e = 0; e < 3; e++) for (int e2 = 0; e2 < 3; e2++) sh += idx[t2 * 3 + e] == idx[(t2 + 1) * 3 + e2]; r.pairNext = sh >= 2; }
                 if (r.ok) for (int e = 0; e < 3; e++) for (int k = 0; k < 2; k++) { float x = crd(idx[t2 * 3 + e], k); gmin[k] = std::min(gmin[k], x); gmax[k] = std::max(gmax[k], x); }
             }
+            bool stackUse = true;   // --fx-stack-max-share: the draw's share of the screen (view-plane area over the screen's)
+            if (fxStackW > 0 && scr && fxStackKx > 0 && fxStackKy > 0) { double ar = 0; for (size_t t2 = 0; t2 < nt; t2++) if (tu[t2].ok) ar += 0.5 * fabs(tu[t2].den);
+                stackUse = ar * fxStackKx * fxStackKy / 4.0 <= g_fxStackMaxShare; }
             const int G = nt <= 4 ? 1 : nt <= 48 ? 8 : 32;   // a lone quad needs no grid: 32 x 32 cells cost it 1024 small allocations
             std::vector<std::vector<uint32_t>> grid(G * G);
             float gs[2] = {gmax[0] > gmin[0] ? G / (gmax[0] - gmin[0]) : 0.0f, gmax[1] > gmin[1] ? G / (gmax[1] - gmin[1]) : 0.0f};
@@ -2118,6 +2207,10 @@ struct Renderer {
                             float c2[4]; for (int k = 0; k < 4; k++) c2[k] = 2.0f * (b0 * D[0][k] + b1 * D[1][k] + b2 * D[2][k]);
                             for (int k = 0; k < 3; k++) S[k] += std::min(std::max(0.0f, tk[k] * c2[k]), 1.0f) * std::max(0.0f, c2[3]) * ta2;
                             if (r.pairNext) skip = t2 + 1;   // the other half of this quad shares the diagonal: do not count it twice
+                        }
+                        if (fxStackW > 0 && stackUse) {   // --fx-stack: every baked additive layer of the frame at this point, not this draw's alone
+                            float wq[3], Sb[3]; for (int r = 0; r < 3; r++) wq[r] = XF[r * 4] * qp[0] + XF[r * 4 + 1] * qp[1] + XF[r * 4 + 2] * qp[2] + XF[r * 4 + 3];
+                            if (FxStackAt(wq, Sb)) for (int k = 0; k < 3; k++) S[k] = std::max(S[k], Sb[k]);
                         }
                         for (int k = 0; k < 3; k++) if (S[k] > 1e-6f) {
                             float T;
@@ -2412,6 +2505,7 @@ struct Renderer {
     }
     void BuildFrame(const std::vector<Draw>& draws) {
         for (auto h : transient) retired.push_back(h);
+        fxStackDone = false; fxStackW = 0;
         transient.clear(); insts.clear(); haveCam = false; uiOnly = false; placeholder = false; haveChr = false; skyNear = 1e30f; domeNow = nullptr; g_sunShOn = false; fxEmits.clear(); fxBeams.clear();
         for (const Draw& d : draws)
             if (IsChrLit(PsHash(d)) && d.psCb.size() >= 421 * 16) {
@@ -2526,14 +2620,12 @@ struct Renderer {
                 fx = true;
                 {   // baked: vfxadditive ONE/ONE, and the vfxdefault glitter sheets (ONE/INV_SRC_ALPHA, same 2 COLOR math, VS
                     uint64_t ph = PsHash(d);   // fe917e83: their tint is what makes the 1820 shimmer gold; drawn additive)
-                    bool add = ((ph == 0xdcd859b2e33c28a2ULL || ph == 0x5041113418efdc4aULL || ph == 0x2bf8874965d39ec7ULL) && d.r.srcBlend == 2 && d.r.destBlend == 2) ||
-                               (ph == 0x2bf8874965d39ec7ULL && d.r.srcBlend == 2 && d.r.destBlend == 6) ||   // premultiplied (the save sphere's body): baked and drawn additive, the texture gives its colour
-                               (ph == 0x3ebaabd4be0633b4ULL && d.r.srcBlend == 5 && d.r.destBlend == 2) ||
-                               (ph == 0xdc8d087b034b49f9ULL && d.r.srcBlend == 5 && d.r.destBlend == 2);   // tex 2c a: the bake's layer without the clamp
-                    bool sheet = ph == 0xa7f564f9729de741ULL && d.r.srcBlend == 2 && d.r.destBlend == 6;
+                    const int bk = FxBakeKind(ph, d.r.srcBlend, d.r.destBlend); const bool add = bk == 1, sheet = bk == 2;
+                    if (!fxStackDone && haveCam) BuildFxStack(draws);   // --fx-stack: once a frame, with the camera
                     uint32_t nt = d.r.count / 3; fxAlphaBlendNext = ph == 0xa377bbac22c47c36ULL;
-                    fxBakeNext = g_fxBake && ((add && nt <= (uint32_t)std::max(g_fxBakeTris, std::max(g_fxBakeFarTris, fxBakeBgSky >= 0 ? g_fxBakeNightTris : 0))) || (sheet && nt <= (uint32_t)g_fxBakeSheetTris));
-                    fxBakeNearLimit = add && nt > (uint32_t)g_fxBakeTris; fxBakeSheet = sheet;
+                    const uint32_t farMax = (uint32_t)std::max(g_fxBakeTris, std::max(g_fxBakeFarTris, fxBakeBgSky >= 0 ? g_fxBakeNightTris : 0));
+                    fxBakeNext = g_fxBake && ((add && nt <= std::max(farMax, (uint32_t)g_fxBakeNearTris)) || (sheet && nt <= (uint32_t)g_fxBakeSheetTris));
+                    fxBakeNearLimit = add && nt > (uint32_t)g_fxBakeNearTris; fxBakeFarLimit = add && nt > farMax; fxBakeSheet = sheet;
                 }
             }
             if (!haveCam && !fx) { haveCam = CameraFrom(sc, d, cam); if (haveCam) FogFrom(sc, d, fog); else fog.have = false; }
@@ -3530,6 +3622,10 @@ int main(int argc, char** argv) {
         if (a == "--water-ripple-below" && i + 1 < argc) { g_waterRippleBelow = (float)atof(argv[++i]); continue; }
         if (a == "--water-floor" && i + 1 < argc) { g_waterFloor = (float)atof(argv[++i]); continue; }
         if (a == "--water-hull" && i + 1 < argc) { g_waterHull = atoi(argv[++i]); continue; }
+        if (a == "--fx-stack" && i + 1 < argc) { g_fxStack = atoi(argv[++i]); continue; }
+        if (a == "--fx-stack-w" && i + 1 < argc) { g_fxStackW = atoi(argv[++i]); continue; }
+        if (a == "--fx-stack-max-share" && i + 1 < argc) { g_fxStackMaxShare = (float)atof(argv[++i]); continue; }
+        if (a == "--fx-bake-near-tris" && i + 1 < argc) { g_fxBakeNearTris = atoi(argv[++i]); continue; }
         if (a == "--bg-cutout" && i + 1 < argc) { g_bgCutout = atoi(argv[++i]); continue; }
         if (a == "--water-horizon" && i + 1 < argc) { g_waterHorizon = (float)atof(argv[++i]); continue; }
         if (a == "--water-hull-cover" && i + 1 < argc) { g_waterHullCover = (float)atof(argv[++i]); continue; }
