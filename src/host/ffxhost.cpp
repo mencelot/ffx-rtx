@@ -140,6 +140,10 @@ static float g_chrLightGain = 2.3f;  // --chr-light-gain k: emission for a light
 static float g_chrLightGamma = 1.4f; // --chr-light-gamma g: the exponent of that encoding. Yuna close-up (capture-01820), face / rock against the game: 2.2 too dark and orange, 1.0 flat and bright, 1.4 with gain 2.3 within 2 % (NOTES 50)
 static float g_chrLightMax = 1.6f;   // --chr-light-max m: light sums above m are clipped
 static float g_envAmbient = 0.0f;   // --env-ambient k: the scenery emits texture x vertex colour x k: the flat ambient part of the game's baked light
+static float g_indoorAmbient = 0.0f; // --indoor-ambient k: the same, only in scenes without a sky (those the fill dome lights; mode bit 0x1000000). In the
+                                     // real look a temple interior is lit by effect lights alone: the Besaid temple replays at a mean of 10 against the
+                                     // game's 25 to 30, with red path-tracing grain on the dark stone (13 Dec 2026, captures 45242, 51392, 61157)
+static bool g_indoorNow = false;     // this scene counts as indoors (Renderer: after 30 frames in a row without a sky; only with --indoor-ambient)
                                     // (fit: 0.47 0.45 0.41), which no Remix light supplies (a wide distant light has no effect, 12 Dec 2026)
 static std::wstring g_lightsFile = L"lights.ini";   // --lights-file <name>: the lights file (in the run folder unless a full path)
 static std::wstring g_pbrDir;      // --pbr-dir <folder>: <texture hash>_n.dds (octahedral normals), _r.dds (roughness), _m.dds (metal) for the
@@ -845,6 +849,7 @@ static void GetMeta(const Scene& sc, const Draw& d, DrawMeta& m, bool effect = f
         }
     }
     if (m.skinned && m.alphaRef > 0 && g_chrCutout) m.mode &= ~1;
+    if (g_indoorNow && !m.skinned && !(m.mode & 1)) m.mode |= 0x1000000;   // opaque scenery indoors: g_indoorAmbient
     if (!m.skinned && m.vs->world >= 0 && m.vs->world + 48 <= (int)d.vsCb.size()) memcpy(m.xf, d.vsCb.data() + m.vs->world, 48);   // rows 0..2 of World (out = M v)
     if (!m.skinned && g_vertexColor) {
         auto lit = sc.layouts.find(d.r.layoutId);
@@ -1216,6 +1221,7 @@ struct Renderer {
     // applied to the draws: a scene-struct draw of another shader before the first quad (the character shadow pass; the boot logo
     // and the title screen are the first draws of a frame with no 3D at all). Only captures carry the shadow pass.
     int bgHook = -1; bool bgFrame = false; float bgDepth = 0; int nBgLog = 0;
+    int indoorRun = 0;   // frames in a row whose indoor state differs from g_indoorNow
     bool placeholder = false;   // this frame's 3D camera was the game's placeholder (identity view) or there was none: black
     // Remix does not ray trace with an identity-view camera (D3D9 heritage: that is how 2D/UI passes look). Instances drawn
     // in such frames before the first ray traced frame pile up and were used after their (transient) meshes were destroyed:
@@ -1826,8 +1832,9 @@ struct Renderer {
             mi.emissiveTexture = mi.albedoTexture; mi.emissiveIntensity = g_chrAmbient; mi.emissiveColorConstant = {1, 1, 1};
             if (g_chrLight) { mi.emissiveIntensity = g_chrLightGain * powf(g_chrLightMax, g_chrLightGamma); const float hk[2] = {mi.emissiveIntensity, (float)g_chrLight}; mi.hash = Fnv(hk, sizeof(hk), mi.hash); }
         }
-        if (!(mode & 0x900007) && g_envAmbient > 0 && mi.albedoTexture) {   // opaque scenery: not character, water, blend, sky, effect
-            mi.emissiveTexture = mi.albedoTexture; mi.emissiveIntensity = g_envAmbient; mi.emissiveColorConstant = {1, 1, 1}; mi.hash = Fnv(&g_envAmbient, 4, mi.hash);
+        const float amb = std::max(g_envAmbient, (mode & 0x1000000) ? g_indoorAmbient : 0.0f);
+        if (!(mode & 0x900007) && amb > 0 && mi.albedoTexture) {   // opaque scenery: not character, water, blend, sky, effect
+            mi.emissiveTexture = mi.albedoTexture; mi.emissiveIntensity = amb; mi.emissiveColorConstant = {1, 1, 1}; mi.hash = Fnv(&amb, 4, mi.hash);
         }
         if ((mode & 4) && (mode & 0x400000)) {   // baked effect piece (MakeFxMesh): hue x level, brightness in vertex alpha, no texture
             uint32_t q = (uint32_t)(mode >> 4) & 0xFFF;
@@ -2570,6 +2577,12 @@ struct Renderer {
         }
         placeholder = !haveCam || PlaceholderCamera();
         uiOnly = !haveCam && !ui.empty();
+        {   // indoors: no sky this frame, as the fill dome's test in Submit. Switched after 30 frames in a row, as it rebuilds the scenery
+            const bool in = g_indoorAmbient > 0 && haveCam && !placeholder && !uiOnly && !domeNow && g_fillDome > 0 && insts.size() > 8;
+            if (g_indoorAmbient <= 0) { g_indoorNow = false; indoorRun = 0; }
+            else if (in != g_indoorNow) { if (++indoorRun >= 30) { g_indoorNow = in; indoorRun = 0; Log("indoor ambient %s (x %.2f)", in ? "on" : "off", g_indoorAmbient); } }
+            else indoorRun = 0;
+        }
         if (!bg.empty()) {   // with no 3D camera (the shadow pass but no character in view): the overlay camera, and not shown black
             if (!haveCam || placeholder) { OverlayCamera(); placeholder = false; }
             BuildUI(bg, verts, idx, true);
@@ -3291,6 +3304,7 @@ int main(int argc, char** argv) {
         if (a == "--fx-light-merge" && i + 1 < argc) { g_fxLightMerge = (float)atof(argv[++i]); continue; }
         if (a == "--fx-light-fade" && i + 1 < argc) { g_fxLightFade = (float)atof(argv[++i]); continue; }
         if (a == "--bg-dist" && i + 1 < argc) { g_bgMinDist = (float)atof(argv[++i]); continue; }
+        if (a == "--indoor-ambient" && i + 1 < argc) { g_indoorAmbient = (float)atof(argv[++i]); continue; }
         if (a == "--fx-light-max" && i + 1 < argc) { g_fxLightMax = atoi(argv[++i]); continue; } if (a == "--fx-light-cap" && i + 1 < argc) { g_fxLightCap = (float)atof(argv[++i]); continue; }
         if (a == "--capture" && i + 1 < argc) capPath = argv[++i];
         else if (a == "--live") live = true;

@@ -46,8 +46,8 @@ Most of the game has not been visited.
 - Searchlight shafts are white where the game's have a coloured core; one of the deck's beams does not show.
 - A save sphere's body is still drawn in the 2D layer and shows in front of geometry.
 - Temple interiors are much darker than the game's own picture in the real look, unless effect lights reach them:
-  the corridor of the Besaid temple has a mean of 11 against the game's 30. Effect lights now fade instead of
-  switching (the light cycling seen there); built and replayed, not seen live.
+  the corridor of the Besaid temple has a mean of 11 against the game's 30 (see Not decided: indoor light). Effect
+  lights now fade instead of switching (the light cycling seen there); built and replayed, not seen live.
 
 **Coverage**
 - About 50 of the game's 70 effect shader types are not translated. An untranslated effect stays in the game's 2D
@@ -102,3 +102,5 @@ Observations from play on an RTX 5080, not benchmarks.
 ## Not decided
 
 - Whether the real look becomes the default.
+- Indoor light in the real look (`--indoor-ambient`): none, 0.3 or 0.6; a chooser of Besaid temple replays was made on
+  13 December. Without it temple interiors are far darker than the game's and grainy.

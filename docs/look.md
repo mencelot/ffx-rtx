@@ -117,6 +117,12 @@ real lights on surfaces that respond to light. The painted look stays as the ref
 - Effect materials take no light (`--fx-unlit 1`). Otherwise strong real lights show every sprite as a square.
 - An effect the host does not draw stays in the game's 2D layer and shows through solid objects. The fix is always
   to add the shader to the host and, mirrored, to the hook's skip list.
+- **Indoor light** (`--indoor-ambient k`, off by default): in a scene without a sky (the scenes the fill dome
+  lights) the opaque scenery also emits texture x painted light x k, as `--env-ambient` does everywhere. The state
+  switches after 30 frames in a row, because it rebuilds the scenery's materials. Without it a temple interior in
+  the real look is lit by glowing effects alone: mean 10 against the game's 25 to 30, with red path-tracing grain
+  on the dark stone. 0.3 brings the Besaid temple to the game's level and the grain from 3.4 to 0.4 percent of
+  pixels. Not decided.
 - **Painted rooms**: a room that is a painted picture (Besaid tents) is drawn as an emissive plane behind the
   characters, at least `--bg-dist` units (600) away and beyond the farthest 3D vertex. The characters are lit by the
   fill dome; they cast no shadow on the picture.
