@@ -12,13 +12,14 @@ the game with real light.
 
 | Look | Scenery | Characters | Lights | State |
 |---|---|---|---|---|
-| `painted` | Emits texture times the painted vertex colour | The game's character formula evaluated per vertex, inside the material | Sky as a dome light adds to it | Host default. Matches the game closely; has no cast shadows, because an emitter cannot be in shadow |
+| `painted` | Emits texture times the painted vertex colour | The game's character formula evaluated per vertex, inside the material | Sky as a dome light adds to it | The reference (the default on 12 December). Matches the game closely; has no cast shadows, because an emitter cannot be in shadow |
 | `relit` | Painted light divided out of the albedo by a fitted model | Lit by scene lights | `lights.ini` | The first approach. Kept for comparison |
-| `real` | Albedo with PBR maps | Lit by sun and sky, with a weak fill from the game's character lights | Sky dome light, a sun, a fill dome indoors | The direction of the project: real lights on real materials |
+| `real` | Albedo with PBR maps | Lit by sun and sky, with a weak fill from the game's character lights | Sky dome light, a sun, a fill dome indoors, effect lights | Host default since 13 December. The direction of the project: real lights on real materials |
 
 `--look real` sets: a sun from the sky (`--sun-auto 1.2 --sun-sat 0.75`), `--fill-dome 1`, `--chr-ambient 0.06`,
-`--chr-tex 1.15`, `--specular 2`, `lights-real.ini`, and `--pbr-dir ..\pbr\dds-all` (see
-[materials.md](materials.md); without that folder the look runs with albedo only).
+`--chr-tex 1.15`, `--specular 2`, `--fx-lights 2500`, `lights-real.ini`, and `--pbr-dir ..\pbr\dds-all` (see
+[materials.md](materials.md); without that folder the look runs with albedo only). Each look sets all of these, so
+`--look painted` gives the painted look whatever the default; options after `--look` override single values.
 
 Why the direction moved from painted to real: the painted look reproduces the game almost exactly, which shows
 that the translation is right, but it adds little that path tracing is for. Shadows, contact and reflections need
@@ -136,8 +137,8 @@ real lights on surfaces that respond to light. The painted look stays as the ref
   characters, at least `--bg-dist` units (600) away and beyond the farthest 3D vertex. The characters are lit by the
   fill dome; they cast no shadow on the picture.
 - **Effect lights** (`--fx-lights`): clusters of glowing effects near the camera become sphere lights, with a cap,
-  so a campfire lights the ground. Off by default; strength calibrated by picture. The real look as chosen uses
-  `--fx-lights 2500`.
+  so a campfire lights the ground. Part of the real look (`--fx-lights 2500`), off in the others; strength
+  calibrated by picture.
   Each light keeps its place from frame to frame and fades: it brightens in about 0.15 s and dims or goes out over
   `--fx-light-fade` seconds (1). The strongest six are drawn, those already drawn counted 1.5 times, so a pulsing
   effect does not swap one light for another.

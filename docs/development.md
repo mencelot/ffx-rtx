@@ -45,7 +45,7 @@ replays.
 | `python tools\show.py --fullscreen --game-res monitor` | The same with the base game at the monitor's size, for a sharp 2D layer |
 | `python tools\show.py --side` | Compare: Remix window left, the game's own picture right, same size |
 | `python tools\show.py --side --hook-ini uiDual=1 "--host-args=--ui-alpha 0"` | Compare with menus, text and minimap on the Remix side too |
-| `"--host-args=--look real"` added to any of them | The real look ([look.md](look.md)) |
+| `"--host-args=--look painted"` added to any of them | The painted look, the reference ([look.md](look.md)); the real look is the default |
 
 The launcher installs the hook, starts the host, then the game, and closes the host when the game is gone.
 `python tools\ffxctl.py hook off` removes the hook from the game folder.
@@ -86,7 +86,10 @@ Most problems are solved offline on one captured frame.
    python tools\ddsshot.py host\Screenshots\<newest>.dds out.png
    ```
    Add `--fullscreen` to judge the picture at full size. `python tools\replay.py <frames> --tag x` runs several
-   captures and builds a sheet against the game's picture.
+   captures and builds a sheet against the game's picture. A replay builds its scene once; a setting that switches
+   after some frames in a row (the indoor light) only takes effect with `--test-churn 1`, which rebuilds each frame
+   as the live game does. The Besaid lagoon (02777) replays darker with it (means 55 76 58 against 56 101 97 without): not
+   understood, not checked live.
 5. **Try variants** with host switches rather than rebuilds. Nearly every look parameter has one. `--hide-seq a,b`
    hides draws by sequence number (note: a hidden draw is skipped entirely, including any light made from it).
    `--cam-turn yaw,pitch[,fov]` turns the replay's camera, to see what the game drew outside its own view.

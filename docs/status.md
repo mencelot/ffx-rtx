@@ -25,9 +25,10 @@ Most of the game has not been visited.
 
 ## Look
 
-- The default look (`--look painted`) reproduces the game's painted light and matches the original closely.
-- The real look (`--look real`: sky light, a sun, PBR maps for every surface texture, reflections) is the
-  direction of the project and what recent sessions were played in. It is not the default yet.
+- The real look (`--look real`: sky light, a sun, PBR maps for every surface texture, reflections, effect lights)
+  is the default since 13 December and the direction of the project.
+- The painted look (`--look painted`) reproduces the game's painted light and matches the original closely; it is
+  the reference.
 - Material maps exist for all 12,825 surface textures of the game (generated locally, not in the repository).
 
 ## Known gaps
@@ -88,8 +89,9 @@ Observations from play on an RTX 5080, not benchmarks.
 ## Decided
 
 - The real look is the variant with effect lights: `--look real --fx-lights 2500` (variant 6 of the chooser of
-  12 December, picked on 13 December). `--fx-lights` is still a separate option and off by default in the host; it
-  is not part of the `--look real` bundle yet. Not measured: whether it adds to the frame build time.
+  12 December, picked on 13 December). `--fx-lights 2500` is part of the `--look real` bundle. Not measured:
+  whether it adds to the frame build time.
+- The real look is the default look (13 December, from a chooser of six scenes in both looks).
 - Compare mode keeps the Remix side clean: no 2D layer there by default (13 December). Menus are the exception and
   should show on the Remix side. Not built: `uiDual=1` shows all of the 2D layer or none, so text and the minimap
   come with the menus.
@@ -109,4 +111,3 @@ Observations from play on an RTX 5080, not benchmarks.
 
 ## Not decided
 
-- Whether the real look becomes the default.

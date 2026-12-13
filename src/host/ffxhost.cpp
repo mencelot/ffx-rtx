@@ -176,7 +176,7 @@ static bool g_domeShOn = false; static float g_domeSh[9][3]; static uint64_t g_d
 // so an even sky gives no direction and a sunset points at its bright side. A distant light from there adds k x what the
 // sky alone puts on a surface facing it, in the sky's colour on that side. No sky dome (indoors) or no clear side: no sun.
 // --sun-angle deg: its width (soft shadows); --sun-min-elev deg: lowest height above the horizon.
-// --look real: relit + this sun + lights-real.ini + the PBR maps of ..\pbr\dds-all + specular on (the game's own look has none).
+// --look real (the default): relit + this sun + lights-real.ini + the PBR maps of ..\pbr\dds-all + specular on (the game's own look has none).
 static float g_sunAuto = 0.0f, g_sunAngle = 2.0f, g_sunMinElev = 8.0f, g_sunClear = 0.12f, g_sunSide = 0.25f; static bool g_sunShOn = false; static float g_sunSh[9][3]; static uint64_t g_sunShKey = 0;
 // A daytime sky without a bright side (Besaid: blue above a ring of clouds; an underwater backdrop) still gets a sun (project rule, 12 Dec 2026:
 // every daytime scene has a real sun, night scenes have none). Its direction comes from the light the artists painted into the scenery: a
@@ -3303,12 +3303,20 @@ static void Pump() { MSG msg; while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE
 static std::wstring Widen(const std::string& s) { return std::wstring(s.begin(), s.end()); }
 static std::string Narrow(const std::wstring& s) { std::string o; for (wchar_t c : s) o += (char)c; return o; }
 
+// --look painted|relit|real: the whole bundle, so that each look is the same whatever the default is. real is the default
+// since 13 Dec 2026 (painted from 12 Dec, relit before); options after --look override single values.
+static void SetLook(const std::string& v) {
+    ApplyLook(v == "painted"); const bool r = v == "real";
+    g_fillDome = r ? 1.0f : 0.0f; g_sunAuto = r ? 1.2f : 0.0f; g_sunSat = r ? 0.75f : 1.0f; g_chrAmbient = r ? 0.06f : 0.1f; g_chrTex = r ? 1.15f : 1.6f;
+    g_specular = r ? 2 : 0; g_lightsFile = r ? L"lights-real.ini" : L"lights.ini"; g_pbrDir = r ? L"..\\pbr\\dds-all" : L""; g_fxLights = r ? 2500.0f : 0.0f;
+}
+
 int main(int argc, char** argv) {
     QueryPerformanceFrequency(&g_qpf); QueryPerformanceCounter(&g_t0);
     DisableProcessWindowsGhosting();   // 11 Dec 2026: a click on the windowed picture got it marked Not Responding (white ghost window over it for good)
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     std::string capPath, runtime; double seconds = -1; int shotFrame = 0; bool live = false; int winW = 0, winH = 0;
-    ApplyLook(true);   // default since 12 Dec 2026 (NOTES 49-51); --look relit gives the look before, later options override single values
+    SetLook("real");   // the default look (see SetLook)
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         // Options handled ahead of the chain below (MSVC limits how deep an else-if chain may nest).
@@ -3320,9 +3328,7 @@ int main(int argc, char** argv) {
         if (a == "--chr-hair-cull" && i + 1 < argc) { g_chrHairCull = atoi(argv[++i]); continue; }
         if (a == "--chr-cutout" && i + 1 < argc) { g_chrCutout = atoi(argv[++i]); continue; }
         if (a == "--chr-light-max" && i + 1 < argc) { g_chrLightMax = (float)atof(argv[++i]); continue; }
-        if (a == "--look" && i + 1 < argc) { std::string v = argv[++i]; ApplyLook(v == "painted");
-            if (v == "real") { g_fillDome = 1.0f; g_sunAuto = 1.2f; g_sunSat = 0.75f; g_chrAmbient = 0.06f; g_chrTex = 1.15f; g_specular = 2; g_lightsFile = L"lights-real.ini"; g_pbrDir = L"..\\pbr\\dds-all"; }
-            continue; }
+        if (a == "--look" && i + 1 < argc) { SetLook(argv[++i]); continue; }
         if (a == "--sun-auto" && i + 1 < argc) { g_sunAuto = (float)atof(argv[++i]); continue; }
         if (a == "--sun-fit" && i + 1 < argc) { g_sunFit = (float)atof(argv[++i]); continue; }
         if (a == "--sun-fit-warm" && i + 1 < argc) { g_sunFitWarm = (float)atof(argv[++i]); continue; }

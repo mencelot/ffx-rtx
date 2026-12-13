@@ -31,7 +31,7 @@ src\hook\build.ps1                              # 32-bit hook  -> build\dinput8.
 src\host\build.ps1                              # 64-bit host  -> host\ffxhost.exe  (close the game first)
 python tools\ffxctl.py kill                     # stop the game and host
 python tools\show.py --side                     # compare run, Remix left, the game's own picture right
-python tools\show.py --fullscreen "--host-args=--look real"
+python tools\show.py --fullscreen "--host-args=--look painted"   # the real look is the default
 python tools\ffxctl.py keys "b wait:2000 c" --shot
 host\ffxhost.exe --capture runs\capture-NNNNN.ffxc --runtime remix\runtime-1.6.1 --seconds 15 --shot-frame 300
 python tools\ddsshot.py host\Screenshots\<file>.dds out.png

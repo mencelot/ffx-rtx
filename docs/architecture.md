@@ -107,8 +107,8 @@ frames. Meshes the game culls are sent single sided with the winding the game sh
 **Materials.** Textures are converted to DDS on first use and cached under a content hash. With `--pbr-dir`,
 normal, roughness and metal maps are picked up by that hash ([materials.md](materials.md)).
 
-**Looks.** `--look painted` (default) shows the game's painted light as emission; `--look relit` divides it out
-and lights the scene from a lights file; `--look real` uses real lights on PBR materials.
+**Looks.** `--look real` (default) uses real lights on PBR materials; `--look painted` shows the game's painted
+light as emission; `--look relit` divides it out and lights the scene from a lights file.
 
 **Sky.** The sky dome, in however many parts the scene has, and its blended layers are shaded on the CPU into a
 latitude-longitude image and given to Remix as a dome light. Scenes without a sky get an even fill dome in the

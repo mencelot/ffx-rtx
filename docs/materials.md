@@ -84,7 +84,7 @@ noticeable at start.
 ## Using the maps
 
 ```
-python tools\show.py --fullscreen "--host-args=--look real"
+python tools\show.py --fullscreen
 ```
 
 or `--pbr-dir <folder>` with any look that has real lights. With specular switched off (the `rtx.conf` default)
