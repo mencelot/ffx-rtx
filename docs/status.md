@@ -34,8 +34,13 @@ Most of the game has not been visited.
 
 **Look**
 - Under water the colours are strong.
-- Besaid beach: the game's painted shade sheets show as grey see-through triangles; the cove under the cliff is
-  very dark.
+- Besaid beach: the game's painted shade sheets show as a grey film unless `--vc-blend 1`; the cove under the
+  cliff is very dark. A straight-edged lit wedge on the sand and a pale patch on the cliff remain: lighting of the
+  coarse geometry by the sun and the sky, the same with effects, material maps or the painted look.
+- Salvage ship deck: the far sea is lighter and sparkly, the near sea dark and smooth, with a straight edge where
+  two of the game's sea pieces meet (same material). It comes from the runtime's transmission surface replacement
+  (PSTR): with `rtx.enablePSTR=False` the two match, but the Besaid lagoon's clear water then turns dark. The
+  refractive index, water colour, ripples and the two PSTR split options do not move the edge. Not understood.
 - Lightning in the Submerged Ruins is a smooth violet cloud on replays now; not seen live (no save point near it).
   Lightning of other scenes has not been met.
 - Fog banks are much fainter than in the original, because the game blends them towards a colour and the host can
@@ -104,3 +109,5 @@ Observations from play on an RTX 5080, not benchmarks.
 - Whether the real look becomes the default.
 - Indoor light in the real look (`--indoor-ambient`): none, 0.3 or 0.6; a chooser of Besaid temple replays was made on
   13 December. Without it temple interiors are far darker than the game's and grainy.
+- Glow of the temple wall words (`--fx-glyph-gain`): 1, 8, 25 or 80.
+- Shade sheets of blended scenery (`--vc-blend`): off or on.

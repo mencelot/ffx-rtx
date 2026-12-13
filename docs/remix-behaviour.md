@@ -87,6 +87,12 @@ design but not obvious. Where something was only measured and not understood, it
   mirror at shallow angles, with no help from the host. Reversing the sheet's triangle winding gave identical
   pictures from below (underwater battle capture); what decides the side is not understood. A normal map makes the
   mirror very sensitive at grazing angles: a tilt of a degree or two already moves the reflected image a lot.
+- Two pieces of the same open sea (same translucent material, normals, winding and ripple scale) can render
+  differently: one dark and smooth, the other a sparkly reflection of the horizon, with a straight edge between
+  them (salvage ship deck). `rtx.enablePSTR=False` removes the difference; the refractive index (1.0 to 2.0), the
+  transmittance colour, `rtx.enablePSTROutgoingSplitApproximation` and
+  `rtx.enablePSTRSecondaryIncidentSplitApproximation` do not move the edge. Turning PSTR off darkens clear water
+  over a visible bed (Besaid lagoon) to reflections only. Not understood.
 
 ## Blended and emissive surfaces
 

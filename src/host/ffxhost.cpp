@@ -58,6 +58,9 @@ static int g_chrOp = 3;             // --chr-op n: Remix texture op for the char
                                     // (no 2x/4x), 6 = Add; so --chr-albedo can only darken
 static float g_chrAlbedo = 1.0f;
 static std::set<uint32_t> g_hideSeq;   // --hide-seq a,b,..: skip these draw seqs (replay diagnosis)
+static int g_vcBlend = 0;           // --vc-blend 1: alpha-blended (SRC_ALPHA / INV_SRC_ALPHA) scenery gets the residual vertex colour as opaque
+                                    // scenery does (mode bit 0x2000000), instead of the hue only. Its dark painted shade (Besaid beach: sand
+                                    // layers at vertex alpha ~0.5 along the cliffs, PS 7bdcc3ab) otherwise shows as pale grey see-through sheets
 static int g_envOp = -1;            // --env-op n: texture colour op for vertex-coloured opaque instances (probe)
 static float g_vcConst = -1;
 static std::vector<float> g_fxHdr;   // raw COLOR0 (4 floats per output vertex) of the last draw BuildVerts made (empty: none)
@@ -113,6 +116,12 @@ static const Pow22Lut g_pow22;
 static bool g_fxBakeScreen = true;   // --fx-bake-uv-stack: old stack sum (same uv, nearby). Default: the layers of a draw that
                                      // cover the point on the camera's view plane, each with its own texel (concentric halos)
 static int g_fxBakeTris = 64;
+static float g_fxGlyphGain = 1.0f;   // --fx-glyph-gain k: the baked emission of the temple wall words x k. The Besaid temple's words are
+                                     // additive sheets (vfxadditiveshader dcd859b2, ONE / ONE) of 512 x 128 textures, dark glyphs in a white
+                                     // halo, at vertex alpha 0.01 .. 0.06 that pulses: baked as the game adds them they are faint grey paint
+static const uint64_t kGlyphTex[] = {   // their textures by content hash (the host's tex\<hash>.dds), corridor captures of 13 Dec 2026
+    0xb391b3fd2f21da95ULL, 0x2e7e87ee40c96160ULL, 0xfb668a814a69d7dfULL, 0x87439c1d91b8ff1fULL,
+    0x60a8ba25ac3644aaULL, 0xe564fd4858ce0b07ULL, 0x38bb12c71f288cb4ULL, 0xd75b44cea3dc28f6ULL };
 static int g_fxBakeSheetTris = 256;
 static int g_fxBakeSheetTexels = 32;  // --fx-bake-sheet-texels n: their subdivision (texels per step; the tinted texture's alpha
                                       // carries the per-texel glitter, the grid only colour / brightness; 8 cost ~40 ms a frame live)
@@ -332,6 +341,9 @@ static float g_waterRippleBelow = 0.03f;                // --water-ripple-below 
 static int g_waterFlip = 1;                             // --water-flip 0|1: reverse the sheet's triangle winding. Remix takes the
                                                         // winding's front as the outside (air): the wrong way round the camera
                                                         // counts as under water and the sheet is a total-reflection mirror
+static bool g_skyGround = true;      // --sky-ground 0: a sky-sized kind-2 draw that lies below the horizon stays a baked sky part (before 13 Dec 2026).
+                                     // Besaid beach draws its main sand (seq 49 of capture 36347, 288 triangles, PS a879989d) with the uv-animation
+                                     // shader and wider than kSkyExtent: as a sky part it was unlit and took no shadows (pale see-through wedges)
 static const float kSkyExtent = 4000.0f;   // a draw wider than this (world units, ~10 cm) is sky dome / horizon layer
 
 // ------------------------------------------------------------------ scene store
@@ -849,6 +861,7 @@ static void GetMeta(const Scene& sc, const Draw& d, DrawMeta& m, bool effect = f
         }
     }
     if (m.skinned && m.alphaRef > 0 && g_chrCutout) m.mode &= ~1;
+    if (g_vcBlend && g_vcMode == 3 && !m.skinned && (m.mode & 1) && d.r.srcBlend == 5 && d.r.destBlend == 6) m.mode |= 0x2000000;   // --vc-blend
     if (g_indoorNow && !m.skinned && !(m.mode & 1)) m.mode |= 0x1000000;   // opaque scenery indoors: g_indoorAmbient
     if (!m.skinned && m.vs->world >= 0 && m.vs->world + 48 <= (int)d.vsCb.size()) memcpy(m.xf, d.vsCb.data() + m.vs->world, 48);   // rows 0..2 of World (out = M v)
     if (!m.skinned && g_vertexColor) {
@@ -955,7 +968,7 @@ static const char* BuildVerts(const Scene& sc, const Draw& d, const DrawMeta& m,
             float c[4]; Fetch(vcol, src[k], c);
             if (k == 0) g_fxHdr.assign(verts.size() * 4, 0.0f);
             if (k * 4 + 3 < g_fxHdr.size()) memcpy(&g_fxHdr[k * 4], c, 16);   // raw, for the effect and sky bakes
-            if (g_vcMode == 3 && !m.skinned && !(m.mode & 0x800005)) {   // opaque environment (not effects / overlay): residual of the baked lighting
+            if (g_vcMode == 3 && !m.skinned && (!(m.mode & 0x800005) || (m.mode & 0x2000000))) {   // opaque environment (not effects / overlay; blended with --vc-blend): residual of the baked lighting
                 float wn[3]; for (int r = 0; r < 3; r++) wn[r] = m.xf[r * 4] * N[0] + m.xf[r * 4 + 1] * N[1] + m.xf[r * 4 + 2] * N[2];
                 float wl = sqrtf(wn[0] * wn[0] + wn[1] * wn[1] + wn[2] * wn[2]); if (wl > 1e-8f) for (float& x : wn) x /= wl;
                 float ll = sqrtf(g_vcFitL[0] * g_vcFitL[0] + g_vcFitL[1] * g_vcFitL[1] + g_vcFitL[2] * g_vcFitL[2]);
@@ -1080,7 +1093,7 @@ struct Renderer {
     struct TexFile { std::wstring path; uint64_t hash = 0; };
     std::map<uint64_t, TexFile> ddsOf;                                   // texture id -> dds file
     std::map<std::pair<uint32_t, int>, remixapi_MaterialHandle> mats;    // (tex id, mode | alphaRef << 8)
-    struct Inst { remixapi_MeshHandle mesh; remixapi_Transform xf; uint32_t category; bool vertexColor, blend, effect, ui, skinned, fxBaked, oneSided, skyOpen; int uiKind; int beamPart; };   // beamPart: AddFxBeam
+    struct Inst { remixapi_MeshHandle mesh; remixapi_Transform xf; uint32_t category; bool vertexColor, blend, effect, ui, skinned, fxBaked, oneSided, skyOpen, vcRes; int uiKind; int beamPart; };   // vcRes: --vc-blend   // beamPart: AddFxBeam
     // g_cull: is this draw sent single sided, and must its triangles be rewound for it? The game shows the clockwise side
     // (on screen) when it culls counter-clockwise ones: cull BACK (3) with clockwise fronts, or cull FRONT (2) with
     // counter-clockwise fronts. Remix's front is the clockwise side.
@@ -1436,7 +1449,9 @@ struct Renderer {
     std::map<uint64_t, std::array<float, 27>> domeShOf; std::map<remixapi_LightHandle, uint64_t> domeHashOf;
     std::map<uint64_t, std::array<float, 27>> sunShOf;   // every dome bake's harmonics (both sky kinds), for --sun-auto
     std::map<uint64_t, std::pair<float, int>> domeLevelOf;   // dome bake -> mean linear level of its upper half, sky kind (see g_sunFit)
+    bool domeGround = false;   // the last BakeSkyDome found the draw below the horizon: ground
     remixapi_LightHandle BakeSkyDome(const Draw& d) {
+        domeGround = false;
         if (!haveCam || d.psCb.size() < 67 * 16) return nullptr;
         const float O[3] = {cam.position.x, cam.position.y, cam.position.z};
         const int kind = SkyKind(PsHash(d)); LayerMap M;
@@ -1465,8 +1480,9 @@ struct Renderer {
         int first = -1, last = -1; for (uint32_t y = 0; y < H; y++) if (rowok[y]) { if (first < 0) first = (int)y; last = (int)y; }
         if (first < 0) return nullptr;
         if (kind == 2 && first >= (int)H / 2 - 4) {   // Besaid beach: the sea bed disc (7340 wide, all below eye level) was taken for the sky: a dark dome light and no sea bed
-            if (nGroundLog++ < 6) Log("sky sized draw seq %u ps %016llx lies below the horizon (rows %d..%d): ground, not a sky dome", d.r.seq, (unsigned long long)PsHash(d), first, last);
-            return nullptr;
+            if (nGroundLog++ < 6) Log("sky sized draw seq %u ps %016llx lies below the horizon (rows %d..%d): ground, not a sky dome%s", d.r.seq, (unsigned long long)PsHash(d), first, last,
+                                      g_skyGround ? "; drawn as scenery" : "");
+            domeGround = true; return nullptr;
         }
         for (int y = 0; y < (int)H; y++) if (!rowok[y]) {
             int up = y; while (up >= 0 && !rowok[up]) up--; int dn = y; while (dn < (int)H && !rowok[dn]) dn++;
@@ -2071,6 +2087,11 @@ struct Renderer {
                 std::vector<uint32_t> order(nt); std::iota(order.begin(), order.end(), 0u);
                 std::for_each(std::execution::par, order.begin(), order.end(), [&](uint32_t t) { bakeTri(t); });
             } else for (size_t t = 0; t < nt; t++) bakeTri(t);
+            if (g_fxGlyphGain != 1.0f) {   // --fx-glyph-gain: the temple wall words
+                const TexFile* gt = DdsFor(texId); bool glyph = false;
+                if (gt) for (uint64_t h : kGlyphTex) glyph |= gt->hash == h;
+                if (glyph) for (float& g : E) g *= g_fxGlyphGain;
+            }
             for (float g : E) emax = std::max(emax, g);
             std::vector<float> bright(nv.size(), 0.0f); std::vector<uint32_t> hueRgb(nv.size(), 0xFFFFFFu);
             if (emax > 0) {   // per vertex: hue (max channel 1) and the brightness Remix needs for it
@@ -2460,7 +2481,7 @@ struct Renderer {
             }
             if (!haveCam && !fx) { haveCam = CameraFrom(sc, d, cam); if (haveCam) FogFrom(sc, d, fog); else fog.have = false; }
             DrawMeta m; GetMeta(sc, d, m, fx);
-            Inst in{}; in.vertexColor = m.vertexColor; in.blend = (m.mode & 1) != 0; in.effect = fx; lastFx += fx; in.skinned = m.skinned;
+            Inst in{}; in.vertexColor = m.vertexColor; in.blend = (m.mode & 1) != 0; in.effect = fx; lastFx += fx; in.skinned = m.skinned; in.vcRes = (m.mode & 0x2000000) != 0;
             float scl[3] = {1, 1, 1};
             if (!m.skinned) { ColumnScales(m.xf, scl); UnscaleXf(m.xf, scl); memcpy(m.scl, scl, sizeof(scl)); }
             bool rewind = false; const bool oneSided = OneSided(d, fx, in.blend, m.skinned, m.mode, m.alphaRef, rewind);
@@ -2493,6 +2514,10 @@ struct Renderer {
                     if (!fx && !c.sky && !in.blend && !(m.mode & 0x800000) && m.vertexColor && g_fxHdr.size() == verts.size() * 4) c.fit = FitOf(verts, m.xf, g_fxHdr);
                     if (c.sky && sky2 && g_skyBake && !skyBase.count(baseKey)) { skyBase[baseKey] = true; key = SkyKey2(baseKey); }
                     if (c.sky && sky2 && g_skyBake && g_skyDome) c.dome = BakeSkyDome(d);
+                    if (c.sky && sky2 && !c.dome && domeGround && g_skyGround && !part1 && !shell) {   // ground under the sky size: ordinary scenery
+                        c.sky = false;
+                        if (!in.blend && !(m.mode & 0x800000) && m.vertexColor && g_fxHdr.size() == verts.size() * 4) c.fit = FitOf(verts, m.xf, g_fxHdr);
+                    }
                     if (c.sky && !skyOpaque1.empty() && !fx && (!d.r.blendEnable || part1) && SkyKind(PsHash(d)) == 1) {   // one bake for all the parts
                         const uint64_t bk = Fnv(&skyLayerKey, 8, skyDome1Key);
                         if (sky1Baked && sky1BakedKey == bk) c.dome = sky1Baked;
@@ -2753,7 +2778,7 @@ struct Renderer {
                 be.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_BLEND_EXT; be.alphaBlendEnabled = in.blend;
                 be.srcColorBlendFactor = 6; be.dstColorBlendFactor = 7; be.colorBlendOp = 0;            // VK src alpha / one minus src alpha / add
                 be.srcAlphaBlendFactor = 1; be.dstAlphaBlendFactor = 0; be.alphaBlendOp = 0; be.writeMask = 0xF;
-                int vcm = g_vcMode == 3 && in.blend ? 2 : g_vcMode;   // residual: blended surfaces (shimmer, glow sheets) as baked
+                int vcm = g_vcMode == 3 && in.blend && !in.vcRes ? 2 : g_vcMode;   // residual: blended surfaces (shimmer, glow sheets) as baked, unless --vc-blend
                 be.textureColorOperation = vcm == 1 ? 4 : 3; be.textureColorArg1Source = 1; be.textureColorArg2Source = 2;   // Modulate(2x)(Texture, VertexColor0)
                 if (g_envOp >= 0 && !in.blend) be.textureColorOperation = g_envOp;
                 be.textureAlphaOperation = 3; be.textureAlphaArg1Source = 1; be.textureAlphaArg2Source = 2;   // Modulate
@@ -3335,6 +3360,9 @@ int main(int argc, char** argv) {
         if (a == "--fx-light-fade" && i + 1 < argc) { g_fxLightFade = (float)atof(argv[++i]); continue; }
         if (a == "--bg-dist" && i + 1 < argc) { g_bgMinDist = (float)atof(argv[++i]); continue; }
         if (a == "--indoor-ambient" && i + 1 < argc) { g_indoorAmbient = (float)atof(argv[++i]); continue; }
+        if (a == "--vc-blend" && i + 1 < argc) { g_vcBlend = atoi(argv[++i]); continue; }
+        if (a == "--sky-ground" && i + 1 < argc) { g_skyGround = atoi(argv[++i]) != 0; continue; }
+        if (a == "--fx-glyph-gain" && i + 1 < argc) { g_fxGlyphGain = (float)atof(argv[++i]); continue; }
         if (a == "--fx-light-max" && i + 1 < argc) { g_fxLightMax = atoi(argv[++i]); continue; } if (a == "--fx-light-cap" && i + 1 < argc) { g_fxLightCap = (float)atof(argv[++i]); continue; }
         if (a == "--capture" && i + 1 < argc) capPath = argv[++i];
         else if (a == "--live") live = true;

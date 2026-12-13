@@ -35,6 +35,12 @@ real lights on surfaces that respond to light. The painted look stays as the ref
 - `painted` shows the painting whole as emission (`--env-ambient`, `--vc-gamma`).
 - Specular is off in `rtx.conf` for the painted and relit looks (see "the specular floor" in remix-behaviour.md).
   The real look turns reflections back on without the direct highlight.
+- Blended scenery takes only the hue of its vertex colour in the real look. `--vc-blend 1` gives it the residual
+  as opaque scenery has: the painted shade sheets along the Besaid beach cliffs (vertex alpha about 0.5, dark
+  vertex colour) then darken the sand instead of laying a pale grey film over it. Beach means change by 1 to 2.
+  Off by default; not decided.
+- A draw wider than the sky size whose dome bake lies wholly below the horizon is ground, drawn as scenery
+  (`--sky-ground`, on).
 
 ## Characters
 
@@ -123,6 +129,10 @@ real lights on surfaces that respond to light. The painted look stays as the ref
   the real look is lit by glowing effects alone: mean 10 against the game's 25 to 30, with red path-tracing grain
   on the dark stone. 0.3 brings the Besaid temple to the game's level and the grain from 3.4 to 0.4 percent of
   pixels. Not decided.
+- **Temple wall words** (`--fx-glyph-gain k`, 1 by default): the Besaid temple's words are faint additive sheets
+  (vertex alpha 0.01 to 0.06, pulsing) of eight 512 x 128 textures listed by content hash. The gain multiplies
+  their baked emission so that they glow and the pulse shows. Variants 8, 25 and 80 were made on 13 December;
+  not decided.
 - **Painted rooms**: a room that is a painted picture (Besaid tents) is drawn as an emissive plane behind the
   characters, at least `--bg-dist` units (600) away and beyond the farthest 3D vertex. The characters are lit by the
   fill dome; they cast no shadow on the picture.
