@@ -141,7 +141,8 @@ real lights on surfaces that respond to light. The painted look stays as the ref
   (SRC_ALPHA/ONE) is baked like 3ebaabd4. Fire region means, game formula / before / now: bonfire 144 98 42 /
   58 37 25 / 131 83 38, temple brazier 153 91 39 / pale mist / 138 81 29. The intro frames against the game's
   pictures: 1000 17.24 -> 17.27, 1350 26.67 -> 27.91, 1820 20.87 -> 21.21 (brighter flames drive a brighter
-  effect light; at --fx-lights 600 the campfire frame 1280 goes from 25.7 to 22.7). The sum costs 4 to 9 ms a frame.
+  effect light; at --fx-lights 600 the campfire frame 1280 goes from 25.7 to 22.7, but 2500 was chosen on 13 December
+  from a sheet of five fire scenes). The sum costs 4 to 9 ms a frame.
 - The bake runs every frame for animated effects and is the host's main CPU cost in effect-heavy scenes. It is
   spread over the CPU cores.
 - Effect materials take no light (`--fx-unlit 1`). Otherwise strong real lights show every sprite as a square.

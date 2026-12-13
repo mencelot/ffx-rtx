@@ -107,6 +107,9 @@ Observations from play on an RTX 5080, not benchmarks.
 - The temple wall words glow: `--fx-glyph-gain 8` by default (13 December, from corridor replays).
 - Blended scenery takes its painted shade: `--vc-blend 1` by default (13 December, from Besaid beach replays).
   None of the three seen live yet.
+- Fire is drawn as flames (`--fx-stack` and the near flame bake, 13 December) and lights its surroundings at the
+  real look's strength, `--fx-lights 2500`: chosen over half and a quarter from a sheet of five fire scenes. A
+  quarter is closer to the game's intro campfire picture; the stronger light was preferred. Not seen live yet.
 
 ## Not decided
 
