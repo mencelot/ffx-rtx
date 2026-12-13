@@ -37,10 +37,6 @@ Most of the game has not been visited.
 - Under water the colours are strong.
 - Besaid beach: the cove under the cliff is very dark. A straight-edged lit wedge on the sand and a pale patch on the cliff remain: lighting of the
   coarse geometry by the sun and the sky, the same with effects, material maps or the painted look.
-- Salvage ship deck: the far sea is lighter and sparkly, the near sea dark and smooth, with a straight edge where
-  two of the game's sea pieces meet (same material). It comes from the runtime's transmission surface replacement
-  (PSTR): with `rtx.enablePSTR=False` the two match, but the Besaid lagoon's clear water then turns dark. The
-  refractive index, water colour, ripples and the two PSTR split options do not move the edge. Not understood.
 - Lightning in the Submerged Ruins is a smooth violet cloud on replays now; not seen live (no save point near it).
   Lightning of other scenes has not been met.
 - Fog banks are much fainter than in the original, because the game blends them towards a colour and the host can
@@ -92,6 +88,9 @@ Observations from play on an RTX 5080, not benchmarks.
   12 December, picked on 13 December). `--fx-lights 2500` is part of the `--look real` bundle. Not measured:
   whether it adds to the frame build time.
 - The real look is the default look (13 December, from a chooser of six scenes in both looks).
+- Open sea is dark underneath and the ship's hull below the waterline is left out (`--water-floor 50`,
+  `--water-hull 1`), so the salvage deck's sea is one even surface (13 December, from a chooser of four). Replays
+  of the Besaid lagoon, both beaches and the underwater battle are unchanged. Not seen live.
 - Compare mode keeps the Remix side clean: no 2D layer there by default (13 December). Menus are the exception and
   should show on the Remix side. Not built: `uiDual=1` shows all of the 2D layer or none, so text and the minimap
   come with the menus.

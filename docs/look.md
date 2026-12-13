@@ -102,6 +102,12 @@ real lights on surfaces that respond to light. The painted look stays as the ref
   water sheet and inside its outline, the ripples are weakened to `--water-ripple-below` (0.03, chosen from 0, 0.03,
   0.05, 0.1, 0.2 and 1.0 on 13 December): a gently wavy mirror. Water seen from above keeps `--water-ripple`.
   Curved sea meshes (the sea bowls of Besaid and the deck) never count as seen from below.
+- Open sea (13 December, chosen from a chooser of the salvage deck): `--water-floor d` (50) puts an opaque dark
+  plane under flat water seen from above, at least d units under it and below all scenery, so that the sea does
+  not show the sky through it. `--water-hull 1` leaves out the scenery wholly under such water, inside its outline,
+  when less than `--water-hull-cover` (0.2) of the outline has scenery under it: open sea, not a lagoon over its
+  bed. Covered shares: salvage deck 0.10 (9 draws, the hull), Besaid beach 0.27 (kept), Besaid lagoon 0.97 (kept).
+  The deck's sea then reads 42 far to 40 near instead of 48 with a sharp drop to 37 (the game: 47 to 42).
 
 ## Fog and haze
 

@@ -330,6 +330,13 @@ static bool g_skyLayers = false;    // --sky-layers: also draw the blended horiz
 static bool g_water = true;                             // --no-water: as before
 static float g_waterColor[3] = {0.30f, 0.42f, 0.45f};   // --water-color r g b
 static float g_waterDist = 25.0f, g_waterIor = 1.33f;   // --water-dist d, --water-ior n
+static int g_waterHull = 1;              // --water-hull 0|1 (1, chosen 13 Dec 2026): under open sea (flat water seen from above whose outline is mostly bare underneath: less than
+                                        // --water-hull-cover of it over scenery), the scenery wholly under the water is left out. Through the water the
+                                        // runtime showed the salvage ship's hull as a dark patch with a straight edge in the sea. A lagoon over its bed
+                                        // (Besaid) is not open sea and keeps its bed
+static float g_waterHullCover = 0.2f;   // --water-hull-cover f. Covered share of the outline: salvage deck 0.10, Besaid beach 0.27, Besaid lagoon 0.97
+static float g_waterFloor = 50.0f;      // --water-floor d (50, chosen 13 Dec 2026; 0 = none): an opaque dark plane under flat water seen from above, d below it and below all scenery: open sea
+                                        // has nothing under it, and the runtime's transmission (PSTR) then shows the sky through it (salvage deck)
 static bool g_waterScroll = true;                       // --no-water-scroll: no UV scroll (the shader's o3.xy = v5 + cb68.xy x GlobalTime); the sheet is built every frame either way
 static float g_waterRipple = 1.0f;                      // --water-ripple k: strength of the game's ripple normal map (0 = flat mirror)
 // Seen from below (camera under a flat water sheet, inside its outline) the surface is a total internal reflection mirror of
@@ -1221,7 +1228,8 @@ struct Renderer {
         if (nFitLog++ < 40) Log("lights: painted light of this scene (%.0f vertices of %zu meshes, mean brightness %.3f): brighter towards (%.3f %.3f %.3f) by %.3f -> sun direction (%.2f %.2f %.2f), %.0f deg up%s",
             n, fitKeys.size(), mY, bl > 0 ? b[0] / bl : 0.0, bl > 0 ? b[1] / bl : 0.0, bl > 0 ? b[2] / bl : 0.0, bl, d[0], d[1], d[2], asinf(d[1]) * 57.29578f, clear ? "" : " (no clear side: the default)");
     }
-    struct Cached { FxEmit emit; FxBeam beam; remixapi_MeshHandle mesh = nullptr; bool sky = false, fxBaked = false; std::vector<float> skyPts; remixapi_LightHandle dome = nullptr; LightFit fit; };   // skyPts: world positions (fog stop)
+    struct Cached { FxEmit emit; FxBeam beam; remixapi_MeshHandle mesh = nullptr; bool sky = false, fxBaked = false; std::vector<float> skyPts; remixapi_LightHandle dome = nullptr; LightFit fit;
+                    bool lb = false; float llo[3] = {0, 0, 0}, lhi[3] = {0, 0, 0}; };   // lb: llo / lhi hold the mesh's own extent (--water-hull)   // skyPts: world positions (fog stop)
     float skyNear = 1e30f;   // this frame: distance from the camera to the nearest sky vertex
     bool fxLastBaked = false;          // MakeFxMesh: the mesh it returned is baked (hue in the vertex colour)
     std::unordered_map<uint64_t, Cached> cache;                          // static draws -> mesh
@@ -1690,6 +1698,10 @@ struct Renderer {
     std::map<std::string, int> skipReasons;
     int lastStatic = 0, lastSkinned = 0, lastSky = 0, lastAlpha = 0, lastSkip = 0, lastFx = 0, lastUi = 0; size_t lastTris = 0;
     int waterBelowNow = 0, waterBelowLogged = 0, nWaterBelowLog = 0;   // water sheets seen from below this frame; the count last logged
+    std::vector<remixapi_HardcodedVertex> floorV; std::vector<uint32_t> floorI; float floorTop = 1e30f; int nFloorLog = 0;   // --water-floor
+    remixapi_MaterialHandle floorMat = nullptr;
+    struct WaterBox { float y, lo[2], hi[2]; }; std::vector<WaterBox> waterBoxes;   // --water-hull: this frame's flat water seen from above (y, x / z extent)
+    struct HullCand { size_t i; float lo[3], hi[3]; uint32_t seq; }; std::vector<HullCand> hullCand; int hullLogged = -1, nHullLog = 0;
     float bmin[3] = {1e30f, 1e30f, 1e30f}, bmax[3] = {-1e30f, -1e30f, -1e30f};
 
     const TexFile* DdsFor(uint32_t texId, float scale = 1.0f) {
@@ -1792,6 +1804,15 @@ struct Renderer {
         tf.path = path; tf.hash = hsh; size_t n = (size_t)dt.w * dt.h;
         Log("water normal map: tex %u (%ux%u fmt %u) -> %ls, mean normal %.3f %.3f %.3f, ripple x %.2f", texId, tit->second.w, tit->second.h, tit->second.fmt, name, mean[0] / n, mean[1] / n, mean[2] / n, ripple);
         return &tf;
+    }
+    remixapi_MaterialHandle FloorMaterial() {   // --water-floor: dark, rough, no texture
+        if (floorMat) return floorMat;
+        remixapi_MaterialInfoOpaqueEXT op{}; op.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT;
+        op.albedoConstant = {0.02f, 0.03f, 0.04f}; op.opacityConstant = 1; op.roughnessConstant = 1; op.metallicConstant = 0; op.alphaTestType = 7;
+        remixapi_MaterialInfo mi{}; mi.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO; mi.pNext = &op; mi.hash = 0x3A7EF1003A7EF100ULL;
+        mi.emissiveIntensity = 0; mi.emissiveColorConstant = {0, 0, 0}; mi.spriteSheetRow = 1; mi.spriteSheetCol = 1; mi.spriteSheetFps = 0; mi.filterMode = 1; mi.wrapModeU = 1; mi.wrapModeV = 1;
+        if (rx.CreateMaterial(&mi, &floorMat) != REMIXAPI_ERROR_CODE_SUCCESS) floorMat = nullptr;
+        return floorMat;
     }
     remixapi_MaterialHandle MaterialFor(uint32_t texId, int mode, int alphaRef) {
         auto key = std::make_pair(texId, mode | (alphaRef << 8));
@@ -2532,6 +2553,8 @@ struct Renderer {
                     if (rewind && !c.sky) Rewind(idx);
                     c.mesh = c.dome ? nullptr : fx ? MakeFxMesh(key, verts, idx, m.tex) : MakeMesh(key, verts, idx, skyMat ? skyMat : MaterialFor(m.tex, m.mode | (c.sky ? 2 : 0), m.alphaRef));
                     c.fxBaked = fx && fxLastBaked; if (c.fxBaked) c.emit = fxEmitLast;
+                    if (!c.sky && !fx && !verts.empty()) { c.lb = true; for (int r = 0; r < 3; r++) { c.llo[r] = 1e30f; c.lhi[r] = -1e30f; }
+                        for (const auto& v : verts) for (int r = 0; r < 3; r++) { c.llo[r] = std::min(c.llo[r], v.position[r]); c.lhi[r] = std::max(c.lhi[r], v.position[r]); } }
                     it = cache.emplace(key, c).first;
                     if (!c.sky && !fx) { float lo[3], hi[3]; WorldExtent(verts, m.xf, lo, hi); for (int r = 0; r < 3; r++) { bmin[r] = std::min(bmin[r], lo[r]); bmax[r] = std::max(bmax[r], hi[r]); } }
                 }
@@ -2549,6 +2572,12 @@ struct Renderer {
                 if (bgFrame && haveCam && !it->second.sky) BgDepthAdd(m.xf[3], m.xf[7], m.xf[11]);
                 if (g_fxLights > 0 && it->second.emit.on) AddFxEmit(it->second.emit, m.xf);
                 if (g_beamLights > 0 && it->second.beam.part) in.beamPart = AddFxBeam(it->second.beam, m.xf);
+                if (g_waterHull && !fx && !it->second.sky && it->second.lb) {   // the world extent from the mesh's own (after the loop: under water?)
+                    HullCand h{insts.size(), {1e30f, 1e30f, 1e30f}, {-1e30f, -1e30f, -1e30f}, d.r.seq}; const float* lo = it->second.llo; const float* hi = it->second.lhi; const float* X = m.xf;
+                    for (int c = 0; c < 8; c++) { const float p[3] = {(c & 1) ? hi[0] : lo[0], (c & 2) ? hi[1] : lo[1], (c & 4) ? hi[2] : lo[2]};
+                        for (int r = 0; r < 3; r++) { const float w = X[r * 4] * p[0] + X[r * 4 + 1] * p[1] + X[r * 4 + 2] * p[2] + X[r * 4 + 3]; h.lo[r] = std::min(h.lo[r], w); h.hi[r] = std::max(h.hi[r], w); } }
+                    hullCand.push_back(h);
+                }
                 in.category = (it->second.sky && g_skyCamera) ? REMIXAPI_INSTANCE_CATEGORY_BIT_SKY : 0;
                 in.oneSided = oneSided && !it->second.sky; in.skyOpen = g_skyOpen && it->second.sky;
                 lastSky += it->second.sky; lastStatic++;
@@ -2564,6 +2593,12 @@ struct Renderer {
                     float lo[3], hi[3]; const float ext = WorldExtent(verts, m.xf, lo, hi);   // Curved sea meshes (Besaid beach: y -834..46, camera
                     const float cx = cam.position.x, cy = cam.position.y, cz = cam.position.z;   // at 38) are never "below"
                     if (hi[1] - lo[1] <= 0.01f * ext && cy < lo[1] && cx > lo[0] && cx < hi[0] && cz > lo[2] && cz < hi[2]) { mode |= 0x200000; waterBelowNow++; }
+                    if (g_waterHull && hi[1] - lo[1] <= 0.01f * ext && cy > hi[1]) {   // --water-hull: sheets at one height share one outline
+                        bool joined = false;
+                        for (WaterBox& b : waterBoxes) if (fabsf(b.y - lo[1]) < 1.0f) { b.y = std::min(b.y, lo[1]); b.lo[0] = std::min(b.lo[0], lo[0]); b.lo[1] = std::min(b.lo[1], lo[2]);
+                            b.hi[0] = std::max(b.hi[0], hi[0]); b.hi[1] = std::max(b.hi[1], hi[2]); joined = true; break; }
+                        if (!joined) waterBoxes.push_back({lo[1], {lo[0], lo[2]}, {hi[0], hi[2]}});
+                    }
                 }
                 if (m.skinned && stretchLogs < 40) {   // diagnostic: skinned triangles should be small (characters ~ 20 units tall)
                     float worst = 0;
@@ -2578,6 +2613,17 @@ struct Renderer {
                 if (fx && g_beamLights > 0 && d.r.destBlend == 2) { FxBeam bm = BeamFrom(verts); if (bm.part) in.beamPart = AddFxBeam(bm, m.xf); }
                 in.oneSided = oneSided && !(mode & 2);
                 if (in.oneSided && rewind) Rewind(idx);
+                if (g_waterFloor > 0 && (mode & 0x800000) && !fx && !m.skinned && !(mode & 0x200000)) {   // --water-floor: the outline of flat water
+                    float lo[3], hi[3]; const float ext = WorldExtent(verts, m.xf, lo, hi);
+                    if (hi[1] - lo[1] <= 0.01f * ext) {
+                        const uint32_t base = (uint32_t)floorV.size(); const float* X = m.xf;
+                        for (const auto& v : verts) { remixapi_HardcodedVertex f = v; const float* p = v.position;
+                            f.position[0] = X[0] * p[0] + X[1] * p[1] + X[2] * p[2] + X[3]; f.position[1] = 0; f.position[2] = X[8] * p[0] + X[9] * p[1] + X[10] * p[2] + X[11];
+                            f.normal[0] = 0; f.normal[1] = 1; f.normal[2] = 0; f.color = 0xFFFFFFFF; floorV.push_back(f); }
+                        for (uint32_t k : idx) floorI.push_back(base + k);
+                        floorTop = std::min(floorTop, lo[1]);
+                    }
+                }
                 remixapi_MeshHandle mh = fx ? MakeFxMesh(transientHash++, verts, idx, m.tex) : MakeMesh(transientHash++, verts, idx, MaterialFor(m.tex, mode | (m.skinned ? 0x100000 : 0), m.alphaRef));
                 in.fxBaked = fx && fxLastBaked;
                 if (!mh) { lastSkip++; continue; }
@@ -2588,6 +2634,33 @@ struct Renderer {
             }
             lastAlpha += m.alphaRef > 0;
             insts.push_back(in);
+        }
+        if (!hullCand.empty() && !waterBoxes.empty()) {   // --water-hull: drop the instances wholly under the water, inside its outline
+            std::vector<char> drop(insts.size(), 0); int n = 0, under = 0; uint32_t firstSeq = 0; float coverMax = 0;
+            for (const WaterBox& b : waterBoxes) {   // how much of the outline has scenery under it: a 64 x 64 grid of the boxes' footprints
+                const int G = 64; std::vector<char> cell(G * G, 0); std::vector<size_t> in; const float sx = (b.hi[0] - b.lo[0]) / G, sz = (b.hi[1] - b.lo[1]) / G;
+                if (sx <= 0 || sz <= 0) continue;
+                for (size_t k = 0; k < hullCand.size(); k++) { const HullCand& h = hullCand[k];
+                    if (!(h.i < drop.size() && h.hi[1] < b.y && h.lo[0] >= b.lo[0] && h.hi[0] <= b.hi[0] && h.lo[2] >= b.lo[1] && h.hi[2] <= b.hi[1])) continue;
+                    in.push_back(k);
+                    const int x0 = std::max(0, (int)((h.lo[0] - b.lo[0]) / sx)), x1 = std::min(G - 1, (int)((h.hi[0] - b.lo[0]) / sx));
+                    const int z0 = std::max(0, (int)((h.lo[2] - b.lo[1]) / sz)), z1 = std::min(G - 1, (int)((h.hi[2] - b.lo[1]) / sz));
+                    for (int z = z0; z <= z1; z++) for (int x = x0; x <= x1; x++) cell[z * G + x] = 1; }
+                int c = 0; for (char v : cell) c += v; const float cover = c / (float)(G * G); coverMax = std::max(coverMax, cover); under += (int)in.size();
+                if (cover < g_waterHullCover) for (size_t k : in) { const HullCand& h = hullCand[k]; if (!drop[h.i]) { drop[h.i] = 1; if (!n++) firstSeq = h.seq; } }
+            }
+            if (n) { size_t w = 0; for (size_t k = 0; k < insts.size(); k++) if (!drop[k]) insts[w++] = insts[k]; insts.resize(w); }
+            if (n != hullLogged && nHullLog < 20) { nHullLog++; hullLogged = n; Log("water hull: %d of %d draw(s) wholly under the water left out (first seq %u; %zu water outline(s), covered up to %.2f, open sea under %.2f)",
+                n, under, firstSeq, waterBoxes.size(), coverMax, g_waterHullCover); }
+        }
+        hullCand.clear(); waterBoxes.clear();
+        if (!floorV.empty()) {   // --water-floor: below the water and below all scenery built so far
+            const float y = std::min(floorTop - g_waterFloor, bmin[1] - 1.0f);
+            for (auto& v : floorV) v.position[1] = y;
+            remixapi_MeshHandle mh = FloorMaterial() ? MakeMesh(transientHash++, floorV, floorI, FloorMaterial()) : nullptr;
+            if (mh) { transient.push_back(mh); Inst fi{}; fi.mesh = mh; const float I[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}; memcpy(fi.xf.matrix, I, 48); insts.push_back(fi); }
+            if (nFloorLog < 4) { nFloorLog++; Log("water floor: %zu triangles at y %.1f (water %.1f, scenery bottom %.1f)%s", floorI.size() / 3, y, floorTop, bmin[1], mh ? "" : " FAILED"); }
+            floorV.clear(); floorI.clear(); floorTop = 1e30f;
         }
         if (waterBelowNow != waterBelowLogged && nWaterBelowLog < 40) {
             nWaterBelowLog++; waterBelowLogged = waterBelowNow;
@@ -3354,6 +3427,9 @@ int main(int argc, char** argv) {
         if (a == "--fx-bake-night-tris" && i + 1 < argc) { g_fxBakeNightTris = atoi(argv[++i]); continue; }
         if (a == "--fx-bake-nudge" && i + 1 < argc) { g_fxBakeNudge = (float)atof(argv[++i]); continue; }
         if (a == "--water-ripple-below" && i + 1 < argc) { g_waterRippleBelow = (float)atof(argv[++i]); continue; }
+        if (a == "--water-floor" && i + 1 < argc) { g_waterFloor = (float)atof(argv[++i]); continue; }
+        if (a == "--water-hull" && i + 1 < argc) { g_waterHull = atoi(argv[++i]); continue; }
+        if (a == "--water-hull-cover" && i + 1 < argc) { g_waterHullCover = (float)atof(argv[++i]); continue; }
         if (a == "--cam-turn" && i + 1 < argc) { sscanf(argv[++i], "%f,%f,%f", &g_camYaw, &g_camPitch, &g_camFov); continue; }
         if (a == "--conf" && i + 1 < argc) { g_confArgs.push_back(argv[++i]); continue; }
         if (a == "--no-fx-more") { g_fxMore = false; continue; }
