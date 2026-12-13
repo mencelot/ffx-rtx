@@ -38,7 +38,7 @@ real lights on surfaces that respond to light. The painted look stays as the ref
 - Blended scenery takes only the hue of its vertex colour in the real look. `--vc-blend 1` gives it the residual
   as opaque scenery has: the painted shade sheets along the Besaid beach cliffs (vertex alpha about 0.5, dark
   vertex colour) then darken the sand instead of laying a pale grey film over it. Beach means change by 1 to 2.
-  Off by default; not decided.
+  On by default (chosen on 13 December).
 - A draw wider than the sky size whose dome bake lies wholly below the horizon is ground, drawn as scenery
   (`--sky-ground`, on).
 
@@ -123,16 +123,15 @@ real lights on surfaces that respond to light. The painted look stays as the ref
 - Effect materials take no light (`--fx-unlit 1`). Otherwise strong real lights show every sprite as a square.
 - An effect the host does not draw stays in the game's 2D layer and shows through solid objects. The fix is always
   to add the shader to the host and, mirrored, to the hook's skip list.
-- **Indoor light** (`--indoor-ambient k`, off by default): in a scene without a sky (the scenes the fill dome
+- **Indoor light** (`--indoor-ambient k`, 0.6 by default, chosen on 13 December): in a scene without a sky (the scenes the fill dome
   lights) the opaque scenery also emits texture x painted light x k, as `--env-ambient` does everywhere. The state
   switches after 30 frames in a row, because it rebuilds the scenery's materials. Without it a temple interior in
   the real look is lit by glowing effects alone: mean 10 against the game's 25 to 30, with red path-tracing grain
   on the dark stone. 0.3 brings the Besaid temple to the game's level and the grain from 3.4 to 0.4 percent of
-  pixels. Not decided.
-- **Temple wall words** (`--fx-glyph-gain k`, 1 by default): the Besaid temple's words are faint additive sheets
+  pixels. Only scenes the fill dome lights get it, so in practice the real look.
+- **Temple wall words** (`--fx-glyph-gain k`, 8 by default): the Besaid temple's words are faint additive sheets
   (vertex alpha 0.01 to 0.06, pulsing) of eight 512 x 128 textures listed by content hash. The gain multiplies
-  their baked emission so that they glow and the pulse shows. Variants 8, 25 and 80 were made on 13 December;
-  not decided.
+  their baked emission so that they glow and the pulse shows. Of 1, 8, 25 and 80, 8 was chosen on 13 December.
 - **Painted rooms**: a room that is a painted picture (Besaid tents) is drawn as an emissive plane behind the
   characters, at least `--bg-dist` units (600) away and beyond the farthest 3D vertex. The characters are lit by the
   fill dome; they cast no shadow on the picture.

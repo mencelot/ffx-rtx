@@ -58,7 +58,7 @@ static int g_chrOp = 3;             // --chr-op n: Remix texture op for the char
                                     // (no 2x/4x), 6 = Add; so --chr-albedo can only darken
 static float g_chrAlbedo = 1.0f;
 static std::set<uint32_t> g_hideSeq;   // --hide-seq a,b,..: skip these draw seqs (replay diagnosis)
-static int g_vcBlend = 0;           // --vc-blend 1: alpha-blended (SRC_ALPHA / INV_SRC_ALPHA) scenery gets the residual vertex colour as opaque
+static int g_vcBlend = 1;           // --vc-blend 1 (default; 0 = the hue only): alpha-blended (SRC_ALPHA / INV_SRC_ALPHA) scenery gets the residual vertex colour as opaque
                                     // scenery does (mode bit 0x2000000), instead of the hue only. Its dark painted shade (Besaid beach: sand
                                     // layers at vertex alpha ~0.5 along the cliffs, PS 7bdcc3ab) otherwise shows as pale grey see-through sheets
 static int g_envOp = -1;            // --env-op n: texture colour op for vertex-coloured opaque instances (probe)
@@ -116,7 +116,7 @@ static const Pow22Lut g_pow22;
 static bool g_fxBakeScreen = true;   // --fx-bake-uv-stack: old stack sum (same uv, nearby). Default: the layers of a draw that
                                      // cover the point on the camera's view plane, each with its own texel (concentric halos)
 static int g_fxBakeTris = 64;
-static float g_fxGlyphGain = 1.0f;   // --fx-glyph-gain k: the baked emission of the temple wall words x k. The Besaid temple's words are
+static float g_fxGlyphGain = 8.0f;   // --fx-glyph-gain k (8, chosen 13 Dec 2026): the baked emission of the temple wall words x k. The Besaid temple's words are
                                      // additive sheets (vfxadditiveshader dcd859b2, ONE / ONE) of 512 x 128 textures, dark glyphs in a white
                                      // halo, at vertex alpha 0.01 .. 0.06 that pulses: baked as the game adds them they are faint grey paint
 static const uint64_t kGlyphTex[] = {   // their textures by content hash (the host's tex\<hash>.dds), corridor captures of 13 Dec 2026
@@ -149,7 +149,7 @@ static float g_chrLightGain = 2.3f;  // --chr-light-gain k: emission for a light
 static float g_chrLightGamma = 1.4f; // --chr-light-gamma g: the exponent of that encoding. Yuna close-up (capture-01820), face / rock against the game: 2.2 too dark and orange, 1.0 flat and bright, 1.4 with gain 2.3 within 2 % (NOTES 50)
 static float g_chrLightMax = 1.6f;   // --chr-light-max m: light sums above m are clipped
 static float g_envAmbient = 0.0f;   // --env-ambient k: the scenery emits texture x vertex colour x k: the flat ambient part of the game's baked light
-static float g_indoorAmbient = 0.0f; // --indoor-ambient k: the same, only in scenes without a sky (those the fill dome lights; mode bit 0x1000000). In the
+static float g_indoorAmbient = 0.6f; // --indoor-ambient k (0.6, chosen 13 Dec 2026; 0 = off): the same, only in scenes without a sky (those the fill dome lights; mode bit 0x1000000). In the
                                      // real look a temple interior is lit by effect lights alone: the Besaid temple replays at a mean of 10 against the
                                      // game's 25 to 30, with red path-tracing grain on the dark stone (13 Dec 2026, captures 45242, 51392, 61157)
 static bool g_indoorNow = false;     // this scene counts as indoors (Renderer: after 30 frames in a row without a sky; only with --indoor-ambient)

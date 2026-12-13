@@ -34,8 +34,7 @@ Most of the game has not been visited.
 
 **Look**
 - Under water the colours are strong.
-- Besaid beach: the game's painted shade sheets show as a grey film unless `--vc-blend 1`; the cove under the
-  cliff is very dark. A straight-edged lit wedge on the sand and a pale patch on the cliff remain: lighting of the
+- Besaid beach: the cove under the cliff is very dark. A straight-edged lit wedge on the sand and a pale patch on the cliff remain: lighting of the
   coarse geometry by the sun and the sky, the same with effects, material maps or the painted look.
 - Salvage ship deck: the far sea is lighter and sparkly, the near sea dark and smooth, with a straight edge where
   two of the game's sea pieces meet (same material). It comes from the runtime's transmission surface replacement
@@ -51,7 +50,7 @@ Most of the game has not been visited.
 - Searchlight shafts are white where the game's have a coloured core; one of the deck's beams does not show.
 - A save sphere's body is still drawn in the 2D layer and shows in front of geometry.
 - Temple interiors are much darker than the game's own picture in the real look, unless effect lights reach them:
-  the corridor of the Besaid temple has a mean of 11 against the game's 30 (see Not decided: indoor light). Effect
+  the corridor of the Besaid temple has a mean of 11 against the game's 30 (without `--indoor-ambient`, now 0.6). Effect
   lights now fade instead of switching (the light cycling seen there). Seen live once, in the first room of the
   Cloister of Trials: the picture pulses between means of 12 and 16 with the glowing wall glyph, the same with
   effect lights off, so that pulse is the game's own; the corridor where the switching was worst was not visited.
@@ -103,11 +102,11 @@ Observations from play on an RTX 5080, not benchmarks.
 - The two runtime bugs are not reported upstream for now (13 December).
 - Water seen from below is a gently wavy mirror of the sea bed: `--water-ripple-below 0.03`, the host's default
   (13 December, from replays of the underwater battle off Besaid). Not seen live yet.
+- Indoor light in the real look: `--indoor-ambient 0.6` by default (13 December, from Besaid temple replays).
+- The temple wall words glow: `--fx-glyph-gain 8` by default (13 December, from corridor replays).
+- Blended scenery takes its painted shade: `--vc-blend 1` by default (13 December, from Besaid beach replays).
+  None of the three seen live yet.
 
 ## Not decided
 
 - Whether the real look becomes the default.
-- Indoor light in the real look (`--indoor-ambient`): none, 0.3 or 0.6; a chooser of Besaid temple replays was made on
-  13 December. Without it temple interiors are far darker than the game's and grainy.
-- Glow of the temple wall words (`--fx-glyph-gain`): 1, 8, 25 or 80.
-- Shade sheets of blended scenery (`--vc-blend`): off or on.
