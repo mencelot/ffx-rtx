@@ -71,9 +71,12 @@ In a fullscreen run `ffxctl shot` shows only the game's own window (the 2D layer
 
 Most problems are solved offline on one captured frame.
 
-1. **Capture.** While the game runs, create `runs\dump.req` (any content). The hook writes a text dump of the next
-   frame's calls and a full capture of the one after: `runs\capture-NNNNN.ffxc` plus the game's own picture as
-   `.bmp`. For fixed frame numbers of the intro, set `captureFrames=` in `hook.ini` (see `hook-capture.ini`).
+1. **Capture.** While the game runs, press F9 in the game (or the host's window), or create `runs\dump.req` (any
+   content). The hook writes a text dump of the next frame's calls and a full capture of the one after:
+   `runs\capture-NNNNN.ffxc` plus the game's own picture as `.bmp`; the live host adds its path-traced picture as
+   `capture-NNNNN-remix.bmp` (asked for through `runs\shot.req`). NNNNN is the game's frame counter, which restarts
+   with the game: when that name exists, the date and time are added. The key is `captureKey=` in `hook.ini` (F1 to
+   F24, a virtual key code, or `off`); it only counts while the game's or the host's window is in front. For fixed frame numbers of the intro, set `captureFrames=` in `hook.ini` (see `hook-capture.ini`).
 2. **Look at it.** `python tools\ffxc.py summary|draws <capture>` lists the draws with shaders, blend and textures.
 3. **Name the shader.** `python tools\shader_find.py <hash>` finds a program in the archive and disassembles it;
    `python tools\shader_table.py` builds the full table once.

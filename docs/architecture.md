@@ -56,8 +56,9 @@ Summary only; the details are in [ffx-engine.md](ffx-engine.md).
   maps them. Dynamic buffers are shadowed on the CPU with write watching, and each patch carries a version so that
   a draw is rebuilt with the buffer contents it was issued with. Only draws into back-buffer-sized targets that
   belong to the 3D scene or its effects are sent.
-- `capture.inc`: writes one complete frame to `runs\capture-NNNNN.ffxc` on request (a `runs\dump.req` file, or
-  frame numbers in the configuration), together with a text dump of every call in that frame.
+- `capture.inc`: writes one complete frame to `runs\capture-NNNNN.ffxc` on request (the capture key, a
+  `runs\dump.req` file, or frame numbers in the configuration), together with a text dump of every call in that
+  frame. Live, it then writes `runs\shot.req`, and the host saves its own picture of that moment beside the capture.
 - `ui.inc`: the 2D layer.
   - Play mode (`uiLayer=1`): the hook skips the draws the host renders, so the game's back buffer holds only menus,
     text and movies, and sends that image with each frame.

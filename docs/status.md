@@ -64,11 +64,9 @@ Most of the game has not been visited.
 - Occasional stretches of low frame rate in both windows; the cause is not known.
 - A host or hook change needs a full restart of the game. Numbers in `host\live.conf` and `host\lights.ini` do not.
 - A dialogue's first frame can show as a two-frame black flash.
-- No key in the game for a scene capture. A capture is requested by creating `runs\dump.req` from outside, which a
-  player in a fullscreen game cannot easily do. Wanted: a hotkey the hook watches that captures the frame and also
-  saves the path-traced picture of that moment (a screen grab fails when another window is in front). Captures are
-  named by the game's frame counter and can overwrite an older capture with the same number; the button should give
-  each capture a unique name.
+- The scene capture key (F9, `captureKey=` in `hook.ini`) was tried live once, on the title scene: capture, game picture
+  and path-traced picture were written. A capture whose number exists already gets the date and time in its name;
+  that path was not tried live.
 
 ## Performance
 

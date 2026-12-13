@@ -238,7 +238,14 @@ static void WriteBackbufferBmp(IDXGISwapChain* sc, const char* path) {
 
 static void WriteCapture(IDXGISwapChain* sc) {
     g_internal = true;
-    char path[MAX_PATH]; snprintf(path, sizeof(path), "%sruns\\capture-%05d.ffxc", g_root.c_str(), g_frame);
+    // capture-NNNNN by the game's frame counter; when that exists (the counter restarts with the game), the date and time are added
+    char stem[96]; snprintf(stem, sizeof(stem), "capture-%05d", g_frame);
+    char path[MAX_PATH]; snprintf(path, sizeof(path), "%sruns\\%s.ffxc", g_root.c_str(), stem);
+    if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) {
+        SYSTEMTIME st; GetLocalTime(&st);
+        snprintf(stem, sizeof(stem), "capture-%05d-%04d%02d%02d-%02d%02d%02d", g_frame, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        snprintf(path, sizeof(path), "%sruns\\%s.ffxc", g_root.c_str(), stem);
+    }
     FILE* f = fopen(path, "wb");
     if (!f) { Log("capture: cannot open %s", path); g_internal = false; return; }
     double t0 = Now();
@@ -281,10 +288,14 @@ static void WriteCapture(IDXGISwapChain* sc) {
         texBytes += WriteTexture(f, (ID3D11Texture2D*)t, it->second); nt++;
     }
     fwrite(g_capDraws.data(), 1, g_capDraws.size(), f);
-    { char bmp[MAX_PATH]; snprintf(bmp, sizeof(bmp), "%sruns\\capture-%05d.bmp", g_root.c_str(), g_frame); WriteBackbufferBmp(sc, bmp); }
+    { char bmp[MAX_PATH]; snprintf(bmp, sizeof(bmp), "%sruns\\%s.bmp", g_root.c_str(), stem); WriteBackbufferBmp(sc, bmp); }
     std::vector<uint8_t> p; Put(p, (uint32_t)g_frame); Put(p, (uint32_t)g_capDrawCount); WriteRec(f, REC_FRAME_END, p);
     long long fileSize = _ftelli64(f);
     fclose(f);
+    if (g_cfg.live) {   // the host saves its path-traced picture as runs\<stem>-remix.bmp (ffxhost: ShotRequest)
+        char rq[MAX_PATH]; snprintf(rq, sizeof(rq), "%sruns\\shot.req", g_root.c_str());
+        if (FILE* q = fopen(rq, "w")) { fputs(stem, q); fclose(q); }
+    }
     Log("capture frame %d -> %s: %d draws, %zu VS, %zu PS, %zu layouts, %d buffers (%llu KB, %d from snapshots, %d failed), %d textures (%llu KB), file %lld KB, %.0f ms",
         g_frame, path, g_capDrawCount, g_capVS.size(), g_capPS.size(), g_capLayouts.size(), nb, (unsigned long long)(bufBytes >> 10), nsnap, nfail, nt,
         (unsigned long long)(texBytes >> 10), fileSize >> 10, (Now() - t0) * 1000.0);

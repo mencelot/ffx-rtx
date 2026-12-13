@@ -18,6 +18,8 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdarg>
+#include <cctype>
+#include <cstdlib>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -66,7 +68,14 @@ struct Config {
     bool fxMore = true;                 // fxMore=0: the effect shaders added on 12 Dec 2026 (UiFxBlendOk in ui.inc) stay in the 2D layer; use with the host's --no-fx-more
     bool uiDual = false;                // compare runs: the game keeps its own picture, the 2D layer is drawn a second time into a private target (ui.inc)
     int uiDumpEvery = 0;                // write runs\ui-NNNNN.rgba every N frames
+    int captureKey = 0x78;              // captureKey=F9 (a key name F1..F12, or a virtual key code; 0 or off: none): captures the scene as
+                                        // runs\dump.req does, while the game's or the host's window is in front (h_Present)
 } g_cfg;
+static int ParseKey(const std::string& v) {
+    if ((v[0] == 'F' || v[0] == 'f') && v.size() >= 2 && isdigit((unsigned char)v[1])) { int n = atoi(v.c_str() + 1); return n >= 1 && n <= 24 ? 0x6F + n : 0; }
+    if (v == "off" || v == "none") return 0;
+    return (int)strtol(v.c_str(), nullptr, 0);
+}
 
 static void LoadConfig() {
     g_cfg.dumpFrames = {300, 900, 1200, 1800, 2700};
@@ -89,6 +98,7 @@ static void LoadConfig() {
         else if (k == "fxMore") g_cfg.fxMore = atoi(v.c_str()) != 0;
         else if (k == "uiDual") g_cfg.uiDual = atoi(v.c_str()) != 0;
         else if (k == "uiDumpEvery") g_cfg.uiDumpEvery = atoi(v.c_str());
+        else if (k == "captureKey" && !v.empty()) g_cfg.captureKey = ParseKey(v);
         else if (k == "captureFrames") {
             g_cfg.captureFrames.clear();
             for (char* t = strtok(&v[0], ","); t; t = strtok(nullptr, ",")) g_cfg.captureFrames.insert(atoi(t));
@@ -648,6 +658,14 @@ static void PrintMat(const char* nm, const float* m) {
         m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], m[12], m[13], m[14], m[15]);
 }
 
+// The window in front belongs to the game or to the host (the path-traced picture): a key pressed in another program is not ours.
+static bool ForegroundIsGameOrHost() {
+    HWND w = GetForegroundWindow(); DWORD pid = 0; if (!w || !GetWindowThreadProcessId(w, &pid)) return false;
+    if (pid == GetCurrentProcessId()) return true;
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid); if (!p) return false;
+    char name[MAX_PATH] = {}; DWORD n = MAX_PATH; const bool ok = QueryFullProcessImageNameA(p, 0, name, &n) != 0; CloseHandle(p);
+    const char* b = strrchr(name, '\\'); return ok && _stricmp(b ? b + 1 : name, "ffxhost.exe") == 0;
+}
 static HRESULT STDMETHODCALLTYPE h_Present(IDXGISwapChain* sc, UINT sync, UINT flags) {
     static double lastT = 0; double t = Now();
     if (g_frame == 0) {
@@ -709,6 +727,13 @@ static HRESULT STDMETHODCALLTYPE h_Present(IDXGISwapChain* sc, UINT sync, UINT f
         if (GetFileAttributesA(rq.c_str()) != INVALID_FILE_ATTRIBUTES && MoveFileExA(rq.c_str(), (g_root + "runs\\dump.done").c_str(), MOVEFILE_REPLACE_EXISTING)) {
             g_cfg.dumpFrames.insert(g_frame); g_cfg.captureFrames.insert(g_frame + 2); Log("dump.req: dumping frame %d, capturing frame %d", g_frame, g_frame + 2);
         }
+    }
+    if (g_cfg.captureKey) {   // the scene capture key (hook.ini captureKey): as runs\dump.req, on the key going down
+        static bool was = false; const bool down = (GetAsyncKeyState(g_cfg.captureKey) & 0x8000) != 0;
+        if (down && !was && ForegroundIsGameOrHost()) {
+            g_cfg.dumpFrames.insert(g_frame); g_cfg.captureFrames.insert(g_frame + 2); Log("capture key: dumping frame %d, capturing frame %d", g_frame, g_frame + 2);
+        }
+        was = down;
     }
     if (g_cfg.dumpFrames.count(g_frame)) {
         char p[MAX_PATH]; snprintf(p, sizeof(p), "%sruns\\hook-frame-%05d.txt", g_root.c_str(), g_frame);

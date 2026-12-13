@@ -3104,6 +3104,36 @@ struct UiLayer {
 // saved, so a number can be tried without closing the game (code changes still need a restart: the host is one program).
 //   rtx.<option> = <value>    a Remix option, as in rtx.conf
 //   host.<name> = <number>    one of the host's own numbers from the table below (the ones read again every frame)
+// The hook wrote a scene capture and asks for the picture of this moment (runs\shot.req holds the capture's name): the window's
+// client area as runs\<name>-remix.bmp. PrintWindow with PW_RENDERFULLCONTENT reads the composed window, also behind other windows.
+#pragma comment(lib, "gdi32.lib")
+static void ShotRequest(HWND hwnd, const std::wstring& runDir) {
+    const std::wstring rq = runDir + L"\\..\\runs\\shot.req";
+    if (GetFileAttributesW(rq.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    char stem[128] = {}; if (FILE* f = _wfopen(rq.c_str(), L"r")) { if (!fgets(stem, sizeof(stem), f)) stem[0] = 0; fclose(f); }
+    DeleteFileW(rq.c_str());
+    for (char* c = stem; *c; c++) if (*c == '\r' || *c == '\n' || *c == '\\' || *c == '/' || *c == ':') { *c = 0; break; }
+    if (!stem[0]) return;
+    RECT rc{}; GetClientRect(hwnd, &rc); const int w = rc.right, h = rc.bottom; if (w <= 0 || h <= 0) return;
+    HDC wdc = GetDC(hwnd); HDC mdc = CreateCompatibleDC(wdc);
+    BITMAPINFO bi{}; bi.bmiHeader.biSize = sizeof(bi.bmiHeader); bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h; bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr; HBITMAP bm = CreateDIBSection(wdc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    bool ok = false;
+    if (bm && bits) {
+        HGDIOBJ old = SelectObject(mdc, bm);
+        ok = PrintWindow(hwnd, mdc, 3) != 0;   // PW_CLIENTONLY | PW_RENDERFULLCONTENT
+        GdiFlush(); SelectObject(mdc, old);
+        if (ok) {
+            const std::wstring out = runDir + L"\\..\\runs\\" + std::wstring(stem, stem + strlen(stem)) + L"-remix.bmp";
+            BITMAPFILEHEADER fh{}; fh.bfType = 0x4D42; fh.bfOffBits = sizeof(fh) + sizeof(bi.bmiHeader); fh.bfSize = fh.bfOffBits + (DWORD)w * h * 4;
+            if (FILE* f = _wfopen(out.c_str(), L"wb")) { fwrite(&fh, sizeof(fh), 1, f); fwrite(&bi.bmiHeader, sizeof(bi.bmiHeader), 1, f); fwrite(bits, 4, (size_t)w * h, f); fclose(f); }
+            else ok = false;
+        }
+    }
+    if (bm) DeleteObject(bm); DeleteDC(mdc); ReleaseDC(hwnd, wdc);
+    Log("shot.req: the picture of %s, %dx%d: %s", stem, w, h, ok ? "saved" : "FAILED");
+}
 struct LiveConf {
     remixapi_Interface& rx; std::wstring path; double lastCheck = -10; FILETIME stamp{}; bool have = false;
     LiveConf(remixapi_Interface& r, std::wstring p) : rx(r), path(std::move(p)) {}
@@ -3613,6 +3643,7 @@ int main(int argc, char** argv) {
             remixapi_ErrorCode e = rx.Present(&pi);
             if (e != REMIXAPI_ERROR_CODE_SUCCESS) { errs++; if (errs < 5) Log("Present -> %d", (int)e); }
             rd.AfterPresent();
+            { static double lastShotPoll = 0; if (Now() - lastShotPoll >= 0.25) { lastShotPoll = Now(); ShotRequest(hwnd, runDir); } }
             frame++;
             if (Now() - lastStat >= 5.0) {
                 lastStat = Now();
