@@ -172,7 +172,7 @@ The sky has no shader of its own; it is recognised by shader hash and size. Two 
 
 | Form | Programs | Formula |
 |---|---|---|
-| UV-animation sky | `f4ee4b33`; `e36e365d` (with scene fog); `4fa82b53` (fog amount per vertex, alpha blended) | `x = saturate(tex * k63 * COLOR * (k65 + 1) * k53)`, `y = min(0.3 x + x^0.588, 1)`, `out = 0.5 - 0.5 cos(pi y)` |
+| UV-animation sky | `f4ee4b33`; `e36e365d` (with scene fog); `4fa82b53` (fog amount per vertex, alpha blended); `d6287b64` (`e36e365d` with an alpha test on `tex.a < k66.w`: the opaque dome and horizon ring of Besaid village) | `x = saturate(tex * k63 * COLOR * (k65 + 1) * k53)`, `y = min(0.3 x + x^0.588, 1)`, `out = 0.5 - 0.5 cos(pi y)` |
 | Lit-shader sky | `a879989d` (the scenery shader); `5486d56f` (per-vertex fog); `245ba233` (with emissiveness) | the scenery formula above |
 
 - The vertex colour carries the sky gradient; the texture alone is far too bright.

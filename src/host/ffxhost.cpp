@@ -1275,7 +1275,9 @@ struct Renderer {
     // (Submerged Ruins: dome + two blended haze sheets, vertex colours 0.04..0.22, fogged at FogLimit; NOTES 33).
     // e36e365d: f4ee4b33 with the scene fog (Besaid beach: the sky is four quarter domes, 3759 wide and 2121 high each; NOTES 68).
     // 4fa82b53: e36e365d with the fog amount per vertex (Besaid valley: one whole dome, alpha blended, 3990 wide and 1379 high, the scene's only sky).
-    static bool Sky1Fog(uint64_t ps) { return ps == 0xe36e365d877d53b7ULL || ps == 0x4fa82b53c714ca0aULL; }
+    // d6287b64: e36e365d with an alpha test (discard tex.a < cb66.w); the opaque dome and horizon ring over Besaid village. Unknown, it
+    // was an opaque emissive shell 2000 units across that kept out the sun and the sky light (13 Dec 2026, captures 19382, 27032, 28892).
+    static bool Sky1Fog(uint64_t ps) { return ps == 0xe36e365d877d53b7ULL || ps == 0x4fa82b53c714ca0aULL || ps == 0xd6287b64cb7220e9ULL; }
     static bool Sky1Ps(uint64_t ps) { return ps == 0xf4ee4b33991208dbULL || Sky1Fog(ps); }
     // A part of a kind 1 sky: sky sized, or wide and tall (a quarter of a dome is under kSkyExtent). The shader also scrolls textures on scenery.
     static bool SkySized1(const std::vector<remixapi_HardcodedVertex>& v, const float* xf) {
