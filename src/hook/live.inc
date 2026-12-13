@@ -113,7 +113,8 @@ static void LiveDraw(uint32_t kind, UINT count, UINT start, INT base, UINT inst)
 }
 static void LiveEndFrame(int frame) {
     if (!g_live) { g_liveFrame.clear(); g_liveSeq = 0; g_fadeK = 1; g_fadeC[0] = g_fadeC[1] = g_fadeC[2] = 0; return; }
-    uint32_t fe[6] = {(uint32_t)frame, g_liveSeq};
+    uint32_t fe[7] = {(uint32_t)frame, g_liveSeq};   // + fade k, rgb; fe[6] bit 0: a painted background this frame (host: Renderer::bgHook)
+    fe[6] = g_fs.paintedBg ? 1u : 0u;
     memcpy(&fe[2], &g_fadeK, 4); memcpy(&fe[3], g_fadeC, 12);
     g_fadeK = 1; g_fadeC[0] = g_fadeC[1] = g_fadeC[2] = 0;
     Put(g_liveFrame, (uint32_t)REC_FRAME_END); Put(g_liveFrame, (uint32_t)sizeof(fe)); PutBytes(g_liveFrame, fe, sizeof(fe));

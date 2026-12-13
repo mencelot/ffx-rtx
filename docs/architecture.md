@@ -82,7 +82,7 @@ One record format for capture files and the live pipe: `u32 type, u32 size, payl
 | `REC_TEXTURE` | description and all subresources |
 | `REC_DRAW` | pipeline state, bound resource ids, and the vertex and pixel shader constant bytes |
 | `REC_UI` | the game's 2D output for the frame |
-| `REC_FRAME_END` | frame number, draw count, and the frame's composed screen fade |
+| `REC_FRAME_END` | frame number, draw count, the frame's composed screen fade, and whether its prerendered quads are a painted background (live only) |
 
 `tools/ffxc.py` reads capture files in Python for analysis.
 

@@ -280,6 +280,11 @@ static int g_uiKinds = 14;          // --ui-kinds mask: overlay kinds drawn (bit
 static float g_uiDistance = 1.5f;   // --ui-distance d: the overlay is placed on a plane d units in front of the camera
 static int g_uiMode = 1;            // --ui-mode: 0 like effects (emissive constant; Remix drops the texture colour: yellow titles
                                     // turn white), 1 emissive texture = the glyph atlas (overlay COLOR0 is a uniform 1.0)
+static float g_bgMinDist = 600.0f;   // --bg-dist d: a painted background (the prerendered quads of a room drawn in 2D, under its 3D characters: Besaid
+                                    // tents, 13 Dec 2026, captures 24602 / 25127 / 34892) is a plane at least d units (10 cm each) from the camera and
+                                    // 1.5 x beyond the farthest 3D vertex: behind everything, as in the game, where it is drawn first at the far depth.
+                                    // In the 2D layer, or as an overlay near the camera, it covered the characters (live: faint ghosts).
+static constexpr uint64_t kPrerenderedVs = 0x09d9c35315771609ULL;   // phyreprerenderedshader: painted backgrounds, boot logo, title screen
 static float g_uiIntensity = 2.64f;  // --ui-intensity X: overlay emission (tuned 1.0 at exposure 0; 2.64 = 2^1.4 for EV -1.4)
 static float g_fxDebugColor[3] = {-1, -1, -1};   // --fx-debug-color r g b: every effect material gets this emissive constant
 static bool g_fxTint = true;        // effect colour x the texture's alpha-weighted mean colour (Remix's blended emission ignores
@@ -1206,6 +1211,11 @@ struct Renderer {
     std::vector<remixapi_MeshHandle> transient, retired;                 // this frame's skinned meshes / last frame's (destroy after Present)
     FogInfo fog;   // the scene's distance fog, read with the camera
     remixapi_CameraInfoParameterizedEXT cam{}; bool haveCam = false, uiOnly = false;   // uiOnly: no 3D pass (boot notice, logo)
+    // A frame whose prerendered quads are a painted background (g_bgMinDist). The live hook says so in its frame end record (bgHook 1:
+    // it left them out of the 2D layer, 0: it kept them there; -1: an older hook, or a capture). Without that, the hook's own rule is
+    // applied to the draws: a scene-struct draw of another shader before the first quad (the character shadow pass; the boot logo
+    // and the title screen are the first draws of a frame with no 3D at all). Only captures carry the shadow pass.
+    int bgHook = -1; bool bgFrame = false; float bgDepth = 0; int nBgLog = 0;
     bool placeholder = false;   // this frame's 3D camera was the game's placeholder (identity view) or there was none: black
     // Remix does not ray trace with an identity-view camera (D3D9 heritage: that is how 2D/UI passes look). Instances drawn
     // in such frames before the first ray traced frame pile up and were used after their (transient) meshes were destroyed:
@@ -2324,6 +2334,8 @@ struct Renderer {
                 haveChr = true; break;
             }
         lastStatic = lastSkinned = lastSky = lastAlpha = lastSkip = lastFx = lastUi = 0; lastTris = 0; bakeMs = 0; bakeVerts = 0; waterBelowNow = 0;
+        bgFrame = bgHook > 0; bgDepth = 0;
+        if (bgHook < 0) { bool world = false; for (const Draw& d : draws) { const Shader* v = sc.VS(d); if (!v) continue; if (v->hash == kPrerenderedVs) { bgFrame = world; break; } if (v->scene >= 0) world = true; } }
         {   // a new scene: none of this frame's static scenery was in the last frame that had some
             std::vector<uint64_t> nowKeys;
             for (const Draw& d : draws) { if (!sc.IsMain3D(d)) continue; DrawMeta lm; GetMeta(sc, d, lm); if (lm.skinned || UsesDynamic(sc, d)) continue; nowKeys.push_back(StaticKey(sc, d, lm)); }
@@ -2414,13 +2426,15 @@ struct Renderer {
         }
         if (skyOpaque1.empty() || !hadDomeSh) { g_domeShOn = false; g_domeShKey = 0; }   // kept from the frame before while the same kind of sky is drawn
         if (!sky1Here && sameScene && sky1Baked && !sky1Seen.empty()) UseDome(sky1Baked, true);   // every sky part is out of view: the scene keeps its sky light
-        std::vector<const Draw*> ui;
+        std::vector<const Draw*> ui, bg;
         std::vector<remixapi_HardcodedVertex> verts; std::vector<uint32_t> idx;
         for (const Draw& d : draws) {
             bool fx = false;
             if (!g_hideSeq.empty() && g_hideSeq.count(d.r.seq)) continue;
             if (!sc.IsMain3D(d)) {
-                if (int k = (g_ui || g_uiFromGame) ? sc.UiKind(d) : 0) { if (!g_uiFromGame && (g_uiKinds >> k & 1)) ui.push_back(&d); continue; }   // after the loop: needs the camera
+                const int uk = sc.UiKind(d);
+                if (uk == 2 && bgFrame) { bg.push_back(&d); continue; }   // painted background: after the loop, behind the 3D draws
+                if (uk && (g_ui || g_uiFromGame)) { if (!g_uiFromGame && (g_uiKinds >> uk & 1)) ui.push_back(&d); continue; }   // after the loop: needs the camera
                 if (!g_effects || !sc.IsEffect(d)) continue;
                 fx = true;
                 {   // baked: vfxadditive ONE/ONE, and the vfxdefault glitter sheets (ONE/INV_SRC_ALPHA, same 2 COLOR math, VS
@@ -2498,6 +2512,7 @@ struct Renderer {
                     for (size_t k = 0; k + 2 < q.size(); k += 3) { float dx = q[k] - cam.position.x, dy = q[k + 1] - cam.position.y, dz = q[k + 2] - cam.position.z; best = std::min(best, dx * dx + dy * dy + dz * dz); }
                     skyNear = sqrtf(best); }
                 in.mesh = it->second.mesh; memcpy(in.xf.matrix, m.xf, 48); in.fxBaked = it->second.fxBaked;
+                if (bgFrame && haveCam && !it->second.sky) BgDepthAdd(m.xf[3], m.xf[7], m.xf[11]);
                 if (g_fxLights > 0 && it->second.emit.on) AddFxEmit(it->second.emit, m.xf);
                 if (g_beamLights > 0 && it->second.beam.part) in.beamPart = AddFxBeam(it->second.beam, m.xf);
                 in.category = (it->second.sky && g_skyCamera) ? REMIXAPI_INSTANCE_CATEGORY_BIT_SKY : 0;
@@ -2507,6 +2522,8 @@ struct Renderer {
                 if (const char* err = BuildVerts(sc, d, m, verts, idx)) { skipReasons[err]++; lastSkip++; continue; }
                 if (fx) FxAlphaFix(d, verts);
                 if (!m.skinned) BakeScale(verts, scl);
+                if (bgFrame && haveCam) for (const auto& v : verts) { const float* p = v.position; const float* X = m.xf;
+                    BgDepthAdd(X[0] * p[0] + X[1] * p[1] + X[2] * p[2] + X[3], X[4] * p[0] + X[5] * p[1] + X[6] * p[2] + X[7], X[8] * p[0] + X[9] * p[1] + X[10] * p[2] + X[11]); }
                 int mode = m.mode;
                 if (!m.skinned && !fx && !(m.mode & 0x800000) && WorldExtent(verts, m.xf) > kSkyExtent) { mode |= 2; lastSky++; }
                 if ((mode & 0x800000) && haveCam) {   // water seen from below: the camera under a flat sheet, inside its outline (g_waterRippleBelow).
@@ -2551,6 +2568,10 @@ struct Renderer {
         }
         placeholder = !haveCam || PlaceholderCamera();
         uiOnly = !haveCam && !ui.empty();
+        if (!bg.empty()) {   // with no 3D camera (the shadow pass but no character in view): the overlay camera, and not shown black
+            if (!haveCam || placeholder) { OverlayCamera(); placeholder = false; }
+            BuildUI(bg, verts, idx, true);
+        }
         if (haveCam && placeholder) OverlayCamera();
         if (g_fxProbeL >= 0 && haveCam) {   // probe: baked-effect material at the 2116 mask's opaque texel, white hue, level L.
             static remixapi_MeshHandle probe[3] = {};   // NDC x -0.7: 1 quad alpha a; -0.4: 10 quads alpha a; -0.1: 1 quad alpha 255
@@ -2603,15 +2624,18 @@ struct Renderer {
     }
     // Overlay quads -> world-space quads on a plane g_uiDistance in front of the camera, at the same screen position
     // (NDC from the draw's own orthographic WVP). Rendered like the additive effects (texture albedo x COLOR0 emission).
-    void BuildUI(const std::vector<const Draw*>& ui, std::vector<remixapi_HardcodedVertex>& verts, std::vector<uint32_t>& idx) {
+    void BgDepthAdd(float x, float y, float z) { bgDepth = std::max(bgDepth, (x - cam.position.x) * cam.forward.x + (y - cam.position.y) * cam.forward.y + (z - cam.position.z) * cam.forward.z); }
+    void BuildUI(const std::vector<const Draw*>& ui, std::vector<remixapi_HardcodedVertex>& verts, std::vector<uint32_t>& idx, bool background = false) {
         if (!haveCam) OverlayCamera();   // no 3D pass this frame (boot notice, logo)
+        const float bgDist = std::max(g_bgMinDist, 1.5f * bgDepth);
+        if (background && nBgLog < 20) { nBgLog++; Log("painted background: %zu prerendered quads behind the 3D draws, at %.0f (farthest 3D vertex %.0f)", ui.size(), bgDist, bgDepth); }
         float th = tanf(cam.fovYInDegrees * 0.5f / 57.29578f), tw = th * cam.aspect;
         const remixapi_Float3D& P = cam.position; const remixapi_Float3D& F = cam.forward; const remixapi_Float3D& U = cam.up; const remixapi_Float3D& R = cam.right;
         int layer = 0;
         for (const Draw* dp : ui) {
             const Draw& d = *dp;
             int kind = sc.UiKind(d);
-            float dist = g_uiDistance - 0.002f * layer++;   // later draws slightly nearer (layered logo quads)
+            float dist = background ? bgDist * (1.0f - 0.0004f * layer++) : g_uiDistance - 0.002f * layer++;   // later draws slightly nearer (layered logo quads)
             DrawMeta m; GetMeta(sc, d, m, true);
             uint32_t col = 0;   // kinds 2/3: no COLOR0 in the layout; colour (x 0.5, PS2 scale) from the PS constants
             if (kind != 1) {
@@ -2649,7 +2673,7 @@ struct Renderer {
                                             : MakeFxMesh(transientHash++, verts, idx, m.tex, true);
             if (!mh) continue;
             transient.push_back(mh);
-            Inst in{}; in.mesh = mh; in.vertexColor = !opaque && m.vertexColor; in.effect = !opaque; in.ui = true; in.uiKind = kind;
+            Inst in{}; in.mesh = mh; in.vertexColor = !opaque && m.vertexColor; in.effect = !opaque; in.ui = !background; in.uiKind = kind;   // a background goes black with its scene
             float id[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}; memcpy(in.xf.matrix, id, 48);
             insts.push_back(in); lastUi++;
         }
@@ -3264,6 +3288,7 @@ int main(int argc, char** argv) {
         if (a == "--fx-light-area" && i + 1 < argc) { g_fxLightMaxArea = (float)atof(argv[++i]); continue; }
         if (a == "--fx-light-merge" && i + 1 < argc) { g_fxLightMerge = (float)atof(argv[++i]); continue; }
         if (a == "--fx-light-fade" && i + 1 < argc) { g_fxLightFade = (float)atof(argv[++i]); continue; }
+        if (a == "--bg-dist" && i + 1 < argc) { g_bgMinDist = (float)atof(argv[++i]); continue; }
         if (a == "--fx-light-max" && i + 1 < argc) { g_fxLightMax = atoi(argv[++i]); continue; } if (a == "--fx-light-cap" && i + 1 < argc) { g_fxLightCap = (float)atof(argv[++i]); continue; }
         if (a == "--capture" && i + 1 < argc) capPath = argv[++i];
         else if (a == "--live") live = true;
@@ -3549,6 +3574,7 @@ int main(int argc, char** argv) {
                     if (r.data.size() >= 4) gameFrame = U32(r.data.data());
                     readyFadeK = 1; readyFadeC[0] = readyFadeC[1] = readyFadeC[2] = 0;
                     if (r.data.size() >= 24) { memcpy(&readyFadeK, r.data.data() + 8, 4); memcpy(readyFadeC, r.data.data() + 12, 12); }
+                    rd.bgHook = r.data.size() >= 28 ? (int)(U32(r.data.data() + 24) & 1) : -1;   // for the frame built next (ready)
                     break;
                 default: if (!sc.Apply(r.type, r.data.data(), (uint32_t)r.data.size())) badRecs++; break;
                 }

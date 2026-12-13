@@ -169,9 +169,12 @@ struct State {
     D3D11_VIEWPORT vp{};
 } g_st;
 
+static const uint64_t kPrerenderedVs = 0x09d9c35315771609ULL;   // phyreprerenderedshader: painted backgrounds, boot logo, title screen
 // per-frame stats
 struct FrameStats {
     int draws = 0, drawIdx = 0, drawInst = 0, other = 0, rtSwitches = 0, sceneDraws = 0, skinnedDraws = 0;
+    int worldDraws = 0;       // scene-struct draws of other shaders than the prerendered one, in any target (the shadow pass counts)
+    bool paintedBg = false;   // a prerendered quad of this frame is a painted background (ui.inc): told to the host at frame end
     uint64_t prims = 0;
     std::unordered_set<void*> vsSet, rtSet;
     bool haveCam = false; float view[16], proj[16], eye[3];
@@ -537,6 +540,8 @@ static int OnDraw(const char* kind, UINT count, UINT start, INT base, UINT inst)
     const ShaderInfo* vs = vit != g_vs.end() ? &vit->second : nullptr;
     if (vs && vs->offScene >= 0) {
         g_fs.sceneDraws++;
+        if (vs->hash != kPrerenderedVs) g_fs.worldDraws++;
+        else if (g_fs.worldDraws && LiveIsMainDraw(kind[4] == 0 ? 1 : strcmp(kind, "DrawIndexed") == 0 ? 0 : strcmp(kind, "DrawIndexedInstanced") == 0 ? 2 : 3)) g_fs.paintedBg = true;
         if (!g_fs.haveCam) {
             const float* sc = CBFloat(g_st.vsCB[0], vs->offScene);
             if (sc) { memcpy(g_fs.eye, sc, 12); memcpy(g_fs.view, sc + 4, 64); memcpy(g_fs.proj, sc + 20, 64); g_fs.haveCam = true; }
@@ -695,7 +700,7 @@ static HRESULT STDMETHODCALLTYPE h_Present(IDXGISwapChain* sc, UINT sync, UINT f
     Reassert(g_imm);
     HRESULT hr = o_Present(sc, sync, flags);
     g_frame++;
-    g_fs.draws = g_fs.drawIdx = g_fs.drawInst = g_fs.other = g_fs.rtSwitches = g_fs.sceneDraws = g_fs.skinnedDraws = 0; g_fs.prims = 0;
+    g_fs.draws = g_fs.drawIdx = g_fs.drawInst = g_fs.other = g_fs.rtSwitches = g_fs.sceneDraws = g_fs.skinnedDraws = g_fs.worldDraws = 0; g_fs.prims = 0; g_fs.paintedBg = false;
     g_fs.vsSet.clear(); g_fs.rtSet.clear(); g_fs.haveCam = false;
     if (g_cfg.captureFrames.count(g_frame + 1)) g_capArm = true;                  // snapshot dynamic buffers one frame early
     if (g_cfg.captureFrames.count(g_frame)) { g_capArm = true; g_capRec = true; Log("capturing frame %d", g_frame); }

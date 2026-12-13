@@ -230,6 +230,12 @@ default  (a377bbac, SRC_ALPHA/INV_SRC_ALPHA): the same, straight alpha
   the final blit**, with their own depth-stencil buffer used for clipping.
 - Text with a shadow is drawn in white into an offscreen target, blurred, then composited onto the back buffer by
   non-indexed full-screen draws that carry the colour.
+- Some rooms are painted pictures with 3D characters in front (the Besaid tents). The picture is a few
+  `phyreprerenderedshader` quads with an orthographic WorldViewProjection whose depth row is zero: drawn alpha blended,
+  with depth write, at the far depth, after the character shadow pass and before the characters. The boot logo and the
+  title screen use the same shader and state but are the first draws of a frame with no 3D pass. Measured on all 63
+  captures of 13 December (3 rooms, 4 logo and title frames). A character's shadow on the painted floor is a separate
+  blended quad (VS 1ec19048, PS b8ba5b3e) that samples the shadow map; it stays in the 2D layer. Not checked live.
 - The title screen is a prerendered 2048x2048 quad (`phyreprerenderedshader`) with logo and menu text baked in. Its
   shimmering band is one 2D sprite whose texture changes every frame.
 - The alpha channel of the game's frame is not coverage. Post passes write a constant, and glyph quads overwrite

@@ -72,11 +72,16 @@ static int UiDrawClass() {
         const float* M = CBFloat(g_st.vsCB[0], vs.offWVP);
         if (bd.RenderTarget[0].BlendEnable && M && UiCameraPlane(M)) return 0;
     }
-    int kind2d = (ps == 0xa7f564f9729de741ULL && vs.offScene < 0) ? 1 : vs.hash == 0x09d9c35315771609ULL ? 2 : 0;
+    // A prerendered quad after a scene-struct draw of another shader in the same frame (g_fs.worldDraws: the character shadow pass)
+    // is the painted background of a room with 3D characters (Besaid tents, 13 Dec 2026). The game draws it first, at the far depth;
+    // left in the layer it covered the path-traced characters (faint ghosts). The host draws it behind the 3D draws (Renderer::bgFrame,
+    // told by the frame end record). The boot logo and the title screen are the first draws of a frame: 2D, they stay.
+    int kind2d = (ps == 0xa7f564f9729de741ULL && vs.offScene < 0) ? 1 : vs.hash == kPrerenderedVs ? 2 : 0;
     if (kind2d && vs.offWVP >= 0 && g_st.blend) {
         D3D11_BLEND_DESC bd{}; ((ID3D11BlendState*)g_st.blend)->GetDesc(&bd);
         const float* M = CBFloat(g_st.vsCB[0], vs.offWVP);
-        if (bd.RenderTarget[0].BlendEnable && M && fabsf(M[12]) < 1e-6f && fabsf(M[13]) < 1e-6f && fabsf(M[14]) < 1e-6f && fabsf(M[15] - 1) < 1e-6f) return 0;
+        if (bd.RenderTarget[0].BlendEnable && M && fabsf(M[12]) < 1e-6f && fabsf(M[13]) < 1e-6f && fabsf(M[14]) < 1e-6f && fabsf(M[15] - 1) < 1e-6f)
+            return kind2d == 2 && g_fs.worldDraws ? 2 : 0;
     }
     if (vs.offScene < 0 && ps != 0xdcd859b2e33c28a2ULL && ps != 0xb08d6ba085560253ULL && ps != 0x5041113418efdc4aULL &&
         ps != 0xdc8d087b034b49f9ULL && ps != 0xa7f564f9729de741ULL && ps != 0xa377bbac22c47c36ULL && !UiFxBlendOk(ps)) return 1;   // not one of the host's effects

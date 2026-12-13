@@ -117,6 +117,9 @@ real lights on surfaces that respond to light. The painted look stays as the ref
 - Effect materials take no light (`--fx-unlit 1`). Otherwise strong real lights show every sprite as a square.
 - An effect the host does not draw stays in the game's 2D layer and shows through solid objects. The fix is always
   to add the shader to the host and, mirrored, to the hook's skip list.
+- **Painted rooms**: a room that is a painted picture (Besaid tents) is drawn as an emissive plane behind the
+  characters, at least `--bg-dist` units (600) away and beyond the farthest 3D vertex. The characters are lit by the
+  fill dome; they cast no shadow on the picture.
 - **Effect lights** (`--fx-lights`): clusters of glowing effects near the camera become sphere lights, with a cap,
   so a campfire lights the ground. Off by default; strength calibrated by picture. The real look as chosen uses
   `--fx-lights 2500`.
