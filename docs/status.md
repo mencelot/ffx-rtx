@@ -33,8 +33,7 @@ Most of the game has not been visited.
 ## Known gaps
 
 **Look**
-- Under water the colours are strong, and the surface seen from below is a dark ceiling. It should mirror the sea
-  bed, as real water does outside a cone of about 49 degrees from straight up (total internal reflection).
+- Under water the colours are strong.
 - Besaid beach: the game's painted shade sheets show as grey see-through triangles; the cove under the cliff is
   very dark.
 - Lightning in the Submerged Ruins is a smooth violet cloud on replays now; not seen live (no save point near it).
@@ -89,6 +88,8 @@ Observations from play on an RTX 5080, not benchmarks.
 - Glow: the runtime's bloom is on in `host/rtx.conf` (threshold 0.25, intensity 1.0) as a stand-in for the game's
   glow pass. Chosen on 13 December from replays; the difference is small. Not seen live yet.
 - The two runtime bugs are not reported upstream for now (13 December).
+- Water seen from below is a gently wavy mirror of the sea bed: `--water-ripple-below 0.03`, the host's default
+  (13 December, from replays of the underwater battle off Besaid). Not seen live yet.
 
 ## Not decided
 

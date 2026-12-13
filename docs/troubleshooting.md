@@ -25,6 +25,7 @@ The first tool for almost all of these is a captured frame (`runs\dump.req`, see
 | Milky veil over a daytime scene; garish colour under water | The sun lights the volumetric haze | `--sun-vol 0` (default), or haze off in `live.conf` |
 | A bright flat sheet where water should be | A water shader variant the host does not recognise | `tools/flatdraws.py <capture>` finds the sheet, `tools/shader_find.py <hash>` names it; extend `IsWaterPs` |
 | A white glowing floor | A sky-sized water sheet drawn as emissive sky | Same as above |
+| Water seen from below is a grey rippled ceiling instead of a mirror of the sea bed | The game's ripple map at full strength breaks the total internal reflection into flakes at grazing angles | `--water-ripple-below` (0.03 default) weakens the ripples while the camera is under the sheet; log line "water seen from below" |
 | Glow or light sprites show in front of solid objects | The effect's shader is not one the host draws, so it stays in the game's 2D layer, which has no depth | Add the shader and blend to the host and, mirrored, to the hook (`UiFxBlendOk`) |
 | Square pyreflies, square flares | Remix lights blended sprites; a strong real light lights the whole quad | `--fx-unlit 1` (default) |
 | Effect colour wrong (pink or cyan specks, white instead of orange) | Remix emits the albedo colour of a blended surface, not the intended tint | Bake the hue into the vertex colour over a white mask texture (the effect bake does this) |

@@ -83,6 +83,10 @@ design but not obvious. Where something was only measured and not understood, it
 - BC5 normal maps (unsigned octahedral, flat = 128 128 0) and BC4 roughness or metal maps with a DX10 header load
   correctly.
 - Fully metallic surfaces under a dark sky are black. Metal values for painted game textures want to be partial.
+- A translucent material (refractive index 1.33, no thin wall) seen from below is a total internal reflection
+  mirror at shallow angles, with no help from the host. Reversing the sheet's triangle winding gave identical
+  pictures from below (underwater battle capture); what decides the side is not understood. A normal map makes the
+  mirror very sensitive at grazing angles: a tilt of a degree or two already moves the reflected image a lot.
 
 ## Blended and emissive surfaces
 

@@ -89,6 +89,12 @@ real lights on surfaces that respond to light. The painted look stays as the ref
 - A water sheet that is not recognised arrives as an ordinary mesh with its base texture: a flat coloured sheet,
   or, when it is sky sized, a glowing floor.
 - It is deliberately darker than the game's. Open: only one of the game's moving layers is animated.
+- **Seen from below** the surface mirrors the sea bed (total internal reflection outside a cone of about 49 degrees
+  from straight up); the runtime does this by itself. At the game's ripple strength the mirror broke into a grey
+  rippled ceiling, because the ripple map is fine and the view grazes the surface. While the camera is under a flat
+  water sheet and inside its outline, the ripples are weakened to `--water-ripple-below` (0.03, chosen from 0, 0.03,
+  0.05, 0.1, 0.2 and 1.0 on 13 December): a gently wavy mirror. Water seen from above keeps `--water-ripple`.
+  Curved sea meshes (the sea bowls of Besaid and the deck) never count as seen from below.
 
 ## Fog and haze
 

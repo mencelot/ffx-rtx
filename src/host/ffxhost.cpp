@@ -310,8 +310,14 @@ static bool g_skyLayers = false;    // --sky-layers: also draw the blended horiz
 static bool g_water = true;                             // --no-water: as before
 static float g_waterColor[3] = {0.30f, 0.42f, 0.45f};   // --water-color r g b
 static float g_waterDist = 25.0f, g_waterIor = 1.33f;   // --water-dist d, --water-ior n
-static bool g_waterScroll = true;                       // --no-water-scroll: rebuild the sheet every frame with the shader's UV scroll (o3.xy = v5 + cb68.xy x GlobalTime)
+static bool g_waterScroll = true;                       // --no-water-scroll: no UV scroll (the shader's o3.xy = v5 + cb68.xy x GlobalTime); the sheet is built every frame either way
 static float g_waterRipple = 1.0f;                      // --water-ripple k: strength of the game's ripple normal map (0 = flat mirror)
+// Seen from below (camera under a flat water sheet, inside its outline) the surface is a total internal reflection mirror of
+// the sea bed outside a cone of about 49 degrees from straight up; Remix does this by itself. At the game's ripple strength
+// the mirror breaks into flakes, because its ripple map is fine and the view grazes the surface (underwater battle off Besaid,
+// capture 238682, 13 Dec 2026: 1.0 = a grey rippled ceiling, 0 = a clean mirror, 0.03 a wavy mirror of recognisable shapes).
+// 0.03 chosen by the user from shots of 0, 0.03, 0.05, 0.1, 0.2 and 1.0 (13 Dec 2026).
+static float g_waterRippleBelow = 0.03f;                // --water-ripple-below k: the ripple strength used while the camera is below
 static int g_waterFlip = 1;                             // --water-flip 0|1: reverse the sheet's triangle winding. Remix takes the
                                                         // winding's front as the outside (air): the wrong way round the camera
                                                         // counts as under water and the sheet is a total-reflection mirror
@@ -1641,6 +1647,7 @@ struct Renderer {
     }
     std::map<std::string, int> skipReasons;
     int lastStatic = 0, lastSkinned = 0, lastSky = 0, lastAlpha = 0, lastSkip = 0, lastFx = 0, lastUi = 0; size_t lastTris = 0;
+    int waterBelowNow = 0, waterBelowLogged = 0, nWaterBelowLog = 0;   // water sheets seen from below this frame; the count last logged
     float bmin[3] = {1e30f, 1e30f, 1e30f}, bmax[3] = {-1e30f, -1e30f, -1e30f};
 
     const TexFile* DdsFor(uint32_t texId, float scale = 1.0f) {
@@ -1710,15 +1717,16 @@ struct Renderer {
     }
     // Water ripples: the game's tangent-space normal map (NormalMapSampler; it adds a second, scrolling one) converted to the
     // unsigned octahedral hemisphere encoding Remix reads (hemisphereDirectionToUnsignedOctahedral in its packing.slangh).
-    std::map<uint32_t, TexFile> waterNormals;
-    const TexFile* WaterNormalFor(uint32_t texId) {
-        auto it = waterNormals.find(texId); if (it != waterNormals.end()) return it->second.path.empty() ? nullptr : &it->second;
-        TexFile& tf = waterNormals[texId];
+    std::map<std::pair<uint32_t, float>, TexFile> waterNormals;   // by texture and ripple strength (from above, from below)
+    const TexFile* WaterNormalFor(uint32_t texId, float ripple) {
+        const auto wk = std::make_pair(texId, ripple);
+        auto it = waterNormals.find(wk); if (it != waterNormals.end()) return it->second.path.empty() ? nullptr : &it->second;
+        TexFile& tf = waterNormals[wk];
         auto tit = sc.texs.find(texId); if (tit == sc.texs.end()) { Log("water normal map: tex %u not there", texId); return nullptr; }
         DecTex dt; if (!DecodeMip(tit->second, 1024, dt)) { Log("water normal map: tex %u (fmt %u) not decodable", texId, tit->second.fmt); return nullptr; }
         Tex t; t.w = dt.w; t.h = dt.h; t.fmt = 87; std::vector<uint8_t> lvl((size_t)dt.w * dt.h * 4); double mean[3] = {0, 0, 0};
         for (size_t o = 0; o < (size_t)dt.w * dt.h; o++) {
-            float nx = (dt.px[o * 4] * 2 - 1) * g_waterRipple, ny = (dt.px[o * 4 + 1] * 2 - 1) * g_waterRipple, nz = std::max(dt.px[o * 4 + 2] * 2 - 1, 0.02f);
+            float nx = (dt.px[o * 4] * 2 - 1) * ripple, ny = (dt.px[o * 4 + 1] * 2 - 1) * ripple, nz = std::max(dt.px[o * 4 + 2] * 2 - 1, 0.02f);
             float l = sqrtf(nx * nx + ny * ny + nz * nz); nx /= l; ny /= l; nz /= l; mean[0] += nx; mean[1] += ny; mean[2] += nz;
             float k = 1.0f / (fabsf(nx) + fabsf(ny) + nz), px = nx * k, py = ny * k;
             uint8_t* q = &lvl[o * 4]; q[2] = (uint8_t)lroundf(((px + py) * 0.5f + 0.5f) * 255); q[1] = (uint8_t)lroundf(((px - py) * 0.5f + 0.5f) * 255); q[0] = 0; q[3] = 255;
@@ -1740,24 +1748,25 @@ struct Renderer {
         std::wstring path = runDir + name;
         if (!WriteDds(path, t)) { Log("water normal map: writing %ls failed", name); return nullptr; }
         tf.path = path; tf.hash = hsh; size_t n = (size_t)dt.w * dt.h;
-        Log("water normal map: tex %u (%ux%u fmt %u) -> %ls, mean normal %.3f %.3f %.3f, ripple x %.2f", texId, tit->second.w, tit->second.h, tit->second.fmt, name, mean[0] / n, mean[1] / n, mean[2] / n, g_waterRipple);
+        Log("water normal map: tex %u (%ux%u fmt %u) -> %ls, mean normal %.3f %.3f %.3f, ripple x %.2f", texId, tit->second.w, tit->second.h, tit->second.fmt, name, mean[0] / n, mean[1] / n, mean[2] / n, ripple);
         return &tf;
     }
     remixapi_MaterialHandle MaterialFor(uint32_t texId, int mode, int alphaRef) {
         auto key = std::make_pair(texId, mode | (alphaRef << 8));
         auto it = mats.find(key); if (it != mats.end()) return it->second;
-        if (mode & 0x800000) {   // water (see g_water)
+        if (mode & 0x800000) {   // water (see g_water); 0x200000: seen from below (see g_waterRippleBelow)
+            const bool below = (mode & 0x200000) != 0; const float ripple = below ? g_waterRippleBelow : g_waterRipple;
             remixapi_MaterialInfoTranslucentEXT tr{}; tr.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_TRANSLUCENT_EXT;
             tr.refractiveIndex = g_waterIor; tr.transmittanceColor = {g_waterColor[0], g_waterColor[1], g_waterColor[2]};
             tr.transmittanceMeasurementDistance = g_waterDist; tr.thinWallThickness_hasvalue = 0; tr.useDiffuseLayer = 0;
             remixapi_MaterialInfo mi{}; mi.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO; mi.pNext = &tr;
-            const TexFile* nf = g_waterRipple > 0 ? WaterNormalFor(texId) : nullptr;
+            const TexFile* nf = ripple > 0 ? WaterNormalFor(texId, ripple) : nullptr;
             if (nf) mi.normalTexture = nf->path.c_str();
-            float pk[6] = {g_waterColor[0], g_waterColor[1], g_waterColor[2], g_waterDist, g_waterIor, g_waterRipple}; mi.hash = Fnv(pk, sizeof(pk), (nf ? nf->hash : 0x3A7E2000ULL) + texId);
+            float pk[6] = {g_waterColor[0], g_waterColor[1], g_waterColor[2], g_waterDist, g_waterIor, ripple}; mi.hash = Fnv(pk, sizeof(pk), (nf ? nf->hash : 0x3A7E2000ULL) + texId + (below ? 0x200000ULL : 0));
             mi.spriteSheetRow = 1; mi.spriteSheetCol = 1; mi.spriteSheetFps = 0; mi.filterMode = 1; mi.wrapModeU = 1; mi.wrapModeV = 1;
             remixapi_MaterialHandle h = nullptr; remixapi_ErrorCode e = rx.CreateMaterial(&mi, &h);
             if (e != REMIXAPI_ERROR_CODE_SUCCESS) { nMatFail++; h = nullptr; } else nMat++;
-            Log("water material (normal map tex %u): colour %.2f %.2f %.2f at %.0f units, ior %.2f -> %d", texId, g_waterColor[0], g_waterColor[1], g_waterColor[2], g_waterDist, g_waterIor, (int)e);
+            Log("water material (normal map tex %u%s): colour %.2f %.2f %.2f at %.0f units, ior %.2f, ripple x %.2f -> %d", texId, below ? ", seen from below" : "", g_waterColor[0], g_waterColor[1], g_waterColor[2], g_waterDist, g_waterIor, ripple, (int)e);
             mats[key] = h; return h;
         }
         const TexFile* tf = DdsFor(texId, ((mode & 0x100000) && !(mode & 4)) ? g_chrTex : 1.0f);   // 0x100000: character (skinned)
@@ -2276,7 +2285,7 @@ struct Renderer {
                 for (int k = 0; k < 3; k++) chrSet[18 + k] = cb[26 * 4 + k] + cb[30 * 4 + k] + cb[31 * 4 + k] * cb[31 * 4 + 3];
                 haveChr = true; break;
             }
-        lastStatic = lastSkinned = lastSky = lastAlpha = lastSkip = lastFx = lastUi = 0; lastTris = 0; bakeMs = 0; bakeVerts = 0;
+        lastStatic = lastSkinned = lastSky = lastAlpha = lastSkip = lastFx = lastUi = 0; lastTris = 0; bakeMs = 0; bakeVerts = 0; waterBelowNow = 0;
         {   // a new scene: none of this frame's static scenery was in the last frame that had some
             std::vector<uint64_t> nowKeys;
             for (const Draw& d : draws) { if (!sc.IsMain3D(d)) continue; DrawMeta lm; GetMeta(sc, d, lm); if (lm.skinned || UsesDynamic(sc, d)) continue; nowKeys.push_back(StaticKey(sc, d, lm)); }
@@ -2394,7 +2403,7 @@ struct Renderer {
             float scl[3] = {1, 1, 1};
             if (!m.skinned) { ColumnScales(m.xf, scl); UnscaleXf(m.xf, scl); memcpy(m.scl, scl, sizeof(scl)); }
             bool rewind = false; const bool oneSided = OneSided(d, fx, in.blend, m.skinned, m.mode, m.alphaRef, rewind);
-            if (!m.skinned && !UsesDynamic(sc, d) && !((m.mode & 0x800000) && g_waterScroll)) {
+            if (!m.skinned && !UsesDynamic(sc, d) && !(m.mode & 0x800000)) {   // water is built every frame: UV scroll, side of the camera
                 uint64_t key = StaticKey(sc, d, m);
                 { int32_t q[3]; for (int c = 0; c < 3; c++) q[c] = (int32_t)lroundf(scl[c] * 1024.0f); key = Fnv(q, sizeof(q), key); }
                 if (rewind) { const uint8_t w = 1; key = Fnv(&w, 1, key); }
@@ -2462,6 +2471,11 @@ struct Renderer {
                 if (!m.skinned) BakeScale(verts, scl);
                 int mode = m.mode;
                 if (!m.skinned && !fx && !(m.mode & 0x800000) && WorldExtent(verts, m.xf) > kSkyExtent) { mode |= 2; lastSky++; }
+                if ((mode & 0x800000) && haveCam) {   // water seen from below: the camera under a flat sheet, inside its outline (g_waterRippleBelow).
+                    float lo[3], hi[3]; const float ext = WorldExtent(verts, m.xf, lo, hi);   // Curved sea meshes (Besaid beach: y -834..46, camera
+                    const float cx = cam.position.x, cy = cam.position.y, cz = cam.position.z;   // at 38) are never "below"
+                    if (hi[1] - lo[1] <= 0.01f * ext && cy < lo[1] && cx > lo[0] && cx < hi[0] && cz > lo[2] && cz < hi[2]) { mode |= 0x200000; waterBelowNow++; }
+                }
                 if (m.skinned && stretchLogs < 40) {   // diagnostic: skinned triangles should be small (characters ~ 20 units tall)
                     float worst = 0;
                     for (size_t t = 0; t + 2 < idx.size(); t += 3)
@@ -2485,6 +2499,10 @@ struct Renderer {
             }
             lastAlpha += m.alphaRef > 0;
             insts.push_back(in);
+        }
+        if (waterBelowNow != waterBelowLogged && nWaterBelowLog < 40) {
+            nWaterBelowLog++; waterBelowLogged = waterBelowNow;
+            Log("water seen from below: %d sheet(s) this frame (ripple x %.2f; from above x %.2f)", waterBelowNow, g_waterRippleBelow, g_waterRipple);
         }
         DropBeamParts(); SunFit();
         if (haveCam && insts.size() > 8) {   // diagnostic (12 Dec 2026): the deck's sky dome came and went in the live game
@@ -3197,6 +3215,7 @@ int main(int argc, char** argv) {
         if (a == "--fx-bake-bg-night" && i + 1 < argc) { g_fxBakeBgNight = (float)atof(argv[++i]); continue; }
         if (a == "--fx-bake-night-tris" && i + 1 < argc) { g_fxBakeNightTris = atoi(argv[++i]); continue; }
         if (a == "--fx-bake-nudge" && i + 1 < argc) { g_fxBakeNudge = (float)atof(argv[++i]); continue; }
+        if (a == "--water-ripple-below" && i + 1 < argc) { g_waterRippleBelow = (float)atof(argv[++i]); continue; }
         if (a == "--cam-turn" && i + 1 < argc) { sscanf(argv[++i], "%f,%f,%f", &g_camYaw, &g_camPitch, &g_camFov); continue; }
         if (a == "--conf" && i + 1 < argc) { g_confArgs.push_back(argv[++i]); continue; }
         if (a == "--no-fx-more") { g_fxMore = false; continue; }
